@@ -25,6 +25,7 @@ const IS_COMPONENTS_V2 =
     ? MessageFlags.IsComponentsV2
     : 32768;
 const ACCENT = 0x2b2d31;
+const SEPARATOR_SPACING_SMALL = 1;
 
 if (!TOKEN || !CLIENT_ID) {
   console.error("❌ Missing DISCORD_TOKEN or CLIENT_ID.");
@@ -33,15 +34,12 @@ if (!TOKEN || !CLIENT_ID) {
 
 const DATA_DIR = fs.existsSync("/data") ? "/data" : __dirname;
 const LIBRARY_FILE = path.join(DATA_DIR, "file-library.json");
-const CONFIG_FILE = path.join(DATA_DIR, "config.json");
 const GUILD_CONFIG_DIR = path.join(DATA_DIR, "guild-configs");
 if (!fs.existsSync(GUILD_CONFIG_DIR)) fs.mkdirSync(GUILD_CONFIG_DIR, { recursive: true });
 
 function readJSON(file, fallback) {
   try {
-    return fs.existsSync(file)
-      ? JSON.parse(fs.readFileSync(file, "utf8"))
-      : fallback;
+    return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : fallback;
   } catch {
     return fallback;
   }
@@ -54,17 +52,13 @@ function writeJSON(file, data) {
   fs.renameSync(tmp, file);
 }
 
-// One PUBLIC library — everyone uses the same files
 let library = readJSON(LIBRARY_FILE, { files: [] });
 if (!Array.isArray(library.files)) library.files = [];
 function saveLibrary() {
   writeJSON(LIBRARY_FILE, library);
 }
-
 function loadGuildConfig(guildId) {
-  return readJSON(path.join(GUILD_CONFIG_DIR, String(guildId) + ".json"), {
-    allowedChannelId: null
-  });
+  return readJSON(path.join(GUILD_CONFIG_DIR, String(guildId) + ".json"), { allowedChannelId: null });
 }
 function saveGuildConfig(guildId, cfg) {
   writeJSON(path.join(GUILD_CONFIG_DIR, String(guildId) + ".json"), cfg);
@@ -76,11 +70,7 @@ function isBotOwner(userId) {
   return String(userId) === String(OWNER_ID);
 }
 function isGuildOwner(member, guild) {
-  return (
-    guild &&
-    member &&
-    String(guild.ownerId) === String(member.id || member.user?.id)
-  );
+  return guild && member && String(guild.ownerId) === String(member.id || member.user?.id);
 }
 
 function normalize(name) {
@@ -108,9 +98,7 @@ function ext(name) {
 function isImage(name, contentType) {
   return (
     String(contentType || "").toLowerCase().startsWith("image/") ||
-    /\.(png|jpe?g|gif|webp|bmp|svg|tiff?|ico|avif|heic|heif)$/i.test(
-      String(name || "")
-    )
+    /\.(png|jpe?g|gif|webp|bmp|svg|tiff?|ico|avif|heic|heif)$/i.test(String(name || ""))
   );
 }
 function isAllowedFileType(name, contentType) {
@@ -118,15 +106,301 @@ function isAllowedFileType(name, contentType) {
   const ct = String(contentType || "").toLowerCase();
   if (isImage(name, contentType)) return false;
   return (
-    e === "txt" ||
-    e === "lua" ||
-    e === "luau" ||
-    e === "zip" ||
-    ct.includes("zip") ||
-    ct.includes("lua") ||
-    ct.includes("text/plain")
+    e === "txt" || e === "lua" || e === "luau" || e === "zip" ||
+    ct.includes("zip") || ct.includes("lua") || ct.includes("text/plain")
   );
 }
+function finderDisplayName(filename) {
+  return String(filename || "file").replace(/\.(txt|lua|luau|zip)$/i, "");
+}
+function idForFile() {
+  const chars = "abcdefghijklmnopqrstuvwxyz0123456789";
+  let id;
+  do {
+    id = "";
+    for (let i = 0; i < 4; i++) id += chars.charAt(Math.floor(Math.random() * chars.length));
+  } while (library.files.some((file) => file.id === id));
+  return id;
+}
+
+async function fetchMessages(channel, before) {
+  const options = { limit: 100 };
+  if (before) options.before = before;
+  return await channel.messages.fetch(options);
+}
+
+function attachmentsOf(message) {
+  const result = [];
+  const pushAtt = (a, forwarded) => {
+    if (!a) return;
+    const name = a.name || a.filename;
+    const ct = a.contentType || a.content_type;
+    if (!isAllowedFileType(name, ct)) return;
+    if (!a.name && name) try { a.name = name; } catch {}
+    if (!a.url && (a.proxyURL || a.proxy_url)) {
+      try { a.url = a.proxyURL || a.proxy_url; } catch {}
+    }
+    result.push({ attachment: a, forwarded: !!forwarded });
+  };
+  for (const a of message.attachments?.values?.() || []) pushAtt(a, false);
+  try {
+    const walk = (comps, attSrc, forwarded) => {
+      if (!Array.isArray(comps)) return;
+      for (const c of comps) {
+        if (!c) continue;
+        if (c.type === 13 && c.file) {
+          const name = String(
+            c.file.name || c.file.filename ||
+            String(c.file.url || "").replace(/^attachment:\/\//, "") || "file"
+          );
+          const match = [...(attSrc?.values?.() || [])].find(
+            (x) => (x.name || x.filename) === name
+          );
+          if (match) pushAtt(match, forwarded);
+          else if (c.file.url && String(c.file.url).startsWith("http")) {
+            pushAtt({
+              name, filename: name, url: c.file.url, proxyURL: c.file.url,
+              size: c.file.size || 0, contentType: c.file.content_type || null
+            }, forwarded);
+          }
+        }
+        if (Array.isArray(c.components)) walk(c.components, attSrc, forwarded);
+      }
+    };
+    walk(message.components, message.attachments, false);
+  } catch {}
+  for (const s of message.messageSnapshots?.values?.() || []) {
+    for (const a of s.attachments?.values?.() || []) pushAtt(a, true);
+  }
+  return result;
+}
+
+async function downloadTextFromUrl(url) {
+  const res = await fetch(url, { headers: { "User-Agent": "Mozilla/5.0" }, redirect: "follow" });
+  if (!res.ok) throw new Error("HTTP " + res.status);
+  return await res.text();
+}
+
+async function scanChannel(channel) {
+  if (!channel?.isTextBased?.() || !channel.messages) throw new Error("Not a readable text channel.");
+  if (runningScans.has(channel.id)) throw new Error("Already scanning.");
+  runningScans.add(channel.id);
+  try {
+    const existingBases = new Set(library.files.map((f) => normalizeBase(f.filename)));
+    const existingFullNames = new Set(library.files.map((f) => normalize(f.filename)));
+    const found = [];
+    let before = null, messages = 0, skippedDup = 0, replacedDup = 0;
+    while (true) {
+      const batch = await fetchMessages(channel, before);
+      if (!batch.size) break;
+      for (const msg of batch.values()) {
+        messages++;
+        for (const item of attachmentsOf(msg)) {
+          const a = item.attachment;
+          const filename = a.name || "unknown_file";
+          const baseName = normalizeBase(filename);
+          const fullName = normalize(filename);
+          const fileSize = Number(a.size || 0);
+          const url = a.url || a.proxyURL || a.proxy_url;
+          if (!baseName || !url) continue;
+          if (fileSize === 36) continue;
+          if (existingBases.has(baseName) || existingFullNames.has(fullName)) {
+            const dead = library.files.filter(
+              (f) =>
+                (normalizeBase(f.filename) === baseName || normalize(f.filename) === fullName) &&
+                Number(f.size || 0) === 36
+            );
+            if (dead.length) {
+              library.files = library.files.filter((f) => !dead.includes(f));
+              replacedDup++;
+            } else {
+              skippedDup++;
+              continue;
+            }
+          }
+          existingBases.add(baseName);
+          existingFullNames.add(fullName);
+          found.push({
+            id: idForFile(), filename, url, size: fileSize,
+            contentType: a.contentType || null, channelId: msg.channelId,
+            messageId: msg.id, attachmentId: String(a.id), forwarded: item.forwarded,
+            createdTimestamp: msg.createdTimestamp || Date.now(), scannedAt: Date.now()
+          });
+        }
+      }
+      const oldest = batch.last();
+      if (!oldest || batch.size < 100) break;
+      before = oldest.id;
+    }
+    library.files.push(...found);
+    library.files.sort((a, b) => Number(a.createdTimestamp || 0) - Number(b.createdTimestamp || 0));
+    saveLibrary();
+    return { messages, found: found.length, replaced: replacedDup, skipped: skippedDup, total: library.files.length };
+  } finally {
+    runningScans.delete(channel.id);
+  }
+}
+
+function indexMessageFiles(msg) {
+  if (!msg) return 0;
+  const existingBases = new Set(library.files.map((f) => normalizeBase(f.filename)));
+  const existingFullNames = new Set(library.files.map((f) => normalize(f.filename)));
+  const found = [];
+  for (const item of attachmentsOf(msg)) {
+    const a = item.attachment;
+    const filename = a.name || "unknown_file";
+    const baseName = normalizeBase(filename);
+    const fullName = normalize(filename);
+    const fileSize = Number(a.size || 0);
+    const url = a.url || a.proxyURL || a.proxy_url;
+    if (!baseName || !url) continue;
+    if (fileSize === 36) continue;
+    if (existingBases.has(baseName) || existingFullNames.has(fullName)) {
+      const before = library.files.length;
+      library.files = library.files.filter((f) => {
+        const same = normalizeBase(f.filename) === baseName || normalize(f.filename) === fullName;
+        if (same && Number(f.size || 0) === 36) return false;
+        return true;
+      });
+      if (library.files.length === before) continue;
+    }
+    existingBases.add(baseName);
+    existingFullNames.add(fullName);
+    found.push({
+      id: idForFile(), filename, url, size: fileSize,
+      contentType: a.contentType || null, channelId: msg.channelId,
+      messageId: msg.id, attachmentId: String(a.id), forwarded: item.forwarded,
+      createdTimestamp: msg.createdTimestamp || Date.now(), scannedAt: Date.now()
+    });
+  }
+  if (!found.length) return 0;
+  library.files.push(...found);
+  library.files.sort((a, b) => Number(a.createdTimestamp || 0) - Number(b.createdTimestamp || 0));
+  saveLibrary();
+  return found.length;
+}
+
+function findFiles(query) {
+  query = normalize(query);
+  if (!query) return [];
+  const tokens = query.split(" ").filter(Boolean);
+  return library.files
+    .filter((file) => {
+      if (Number(file.size || 0) === 36) return false;
+      if (!file.url && !file.channelId) return false;
+      if (!isAllowedFileType(file.filename, file.contentType)) return false;
+      const name = normalize(file.filename);
+      const hasTok = (tok) => (" " + name + " ").includes(" " + tok + " ") || name.includes(tok);
+      if (tokens.length) return tokens.every(hasTok);
+      return hasTok(query);
+    })
+    .sort((a, b) => {
+      const na = normalize(a.filename), nb = normalize(b.filename);
+      let sa = 0, sb = 0;
+      if (na === query) sa += 5000;
+      if (nb === query) sb += 5000;
+      if (na.startsWith(query)) sa += 2000;
+      if (nb.startsWith(query)) sb += 2000;
+      return sb - sa;
+    });
+}
+
+function getFile(id) {
+  const f = library.files.find((file) => file.id === String(id || "").trim()) || null;
+  if (f && Number(f.size || 0) === 36) return null;
+  return f;
+}
+
+async function getFreshUrl(file) {
+  if (!file) return null;
+  try {
+    if (file.channelId && file.messageId) {
+      const ch = await client.channels.fetch(file.channelId).catch(() => null);
+      if (ch?.messages) {
+        const orig = await ch.messages.fetch(file.messageId).catch(() => null);
+        if (orig) {
+          let fresh = null;
+          if (file.attachmentId && orig.attachments?.get) fresh = orig.attachments.get(file.attachmentId);
+          if (!fresh && orig.attachments?.size) {
+            for (const a of orig.attachments.values()) {
+              if ((a.name || a.filename) === file.filename) { fresh = a; break; }
+            }
+          }
+          if (fresh?.url) {
+            const sz = Number(fresh.size || 0);
+            if (sz === 36) return null;
+            file.url = fresh.url;
+            file.size = sz || file.size;
+            saveLibrary();
+            return fresh.url;
+          }
+        }
+      }
+    }
+  } catch (e) {
+    console.warn("⚠️ getFreshUrl:", e.message?.slice?.(0, 100) || e);
+  }
+  return file.url || null;
+}
+
+function buildFinderV2Payload({ listLines, pageLabel, actionRow }) {
+  const listText = (listLines || []).join("\n");
+  let content = `## Finder Source Results\n${listText}`;
+  if (pageLabel) content += `\n\n-# ${pageLabel}`;
+  const children = [{ type: 10, content: content.slice(0, 3900) }];
+  children.push({ type: 14, divider: true, spacing: SEPARATOR_SPACING_SMALL });
+  if (actionRow) {
+    children.push({
+      type: 1,
+      components: actionRow.components.map((b) => ({
+        type: 2, style: b.data.style, label: b.data.label,
+        custom_id: b.data.custom_id, disabled: !!b.data.disabled
+      }))
+    });
+  }
+  return {
+    flags: IS_COMPONENTS_V2,
+    components: [{ type: 17, accent_color: ACCENT, components: children }]
+  };
+}
+
+async function replyV2(message, payload) {
+  const base = { ...payload, allowedMentions: { repliedUser: false, parse: [] } };
+  try {
+    if (message?._interaction) {
+      const inter = message._interaction;
+      if (inter.deferred || inter.replied) return await inter.editReply(base);
+      return await inter.reply({ ...base, ephemeral: false });
+    }
+    return await message.channel.send({
+      ...base,
+      reply: message.id ? { messageReference: message.id, failIfNotExists: false } : undefined
+    });
+  } catch {
+    if (message?._interaction) return await message._interaction.editReply(base);
+    return await message.channel.send(base);
+  }
+}
+
+function proxyMsg(interaction, content) {
+  return {
+    id: interaction.id, content: content || "",
+    author: interaction.user, member: interaction.member,
+    channel: interaction.channel, channelId: interaction.channelId,
+    guild: interaction.guild, guildId: interaction.guildId,
+    client: interaction.client,
+    attachments: interaction.options?.getAttachment?.("file")
+      ? { size: 1, values: () => [interaction.options.getAttachment("file")].values(), first: () => interaction.options.getAttachment("file") }
+      : { size: 0, values: () => [].values(), first: () => null },
+    reference: null,
+    _interaction: interaction,
+    reply: (...args) => interaction.editReply(...args),
+    delete: async () => {}
+  };
+}
+
+const paginationMenus = new Map();
+
 function cleanLuaScript(text) {
   if (!text) return "";
   if (typeof text !== "string") { try { text = String(text); } catch { return ""; } }
@@ -328,408 +602,169 @@ function cleanLuaScript(text) {
   return result || "";
 }
 
-function finderDisplayName(filename) {
-  return String(filename || "file").replace(/\.(txt|lua|luau|zip)$/i, "");
-}
-function idForFile() {
-  const chars = "abcdefghijklmnopqrstuvwxyz0123456789";
-  let id;
-  do {
-    id = "";
-    for (let i = 0; i < 4; i++) {
-      id += chars.charAt(Math.floor(Math.random() * chars.length));
-    }
-  } while (library.files.some((file) => file.id === id));
-  return id;
-}
+function detectThreatAnalysis(code) {
+  const raw = String(code || "");
+  const lines = raw.split(/\r?\n/);
 
-async function fetchMessages(channel, before) {
-  const options = { limit: 100 };
-  if (before) options.before = before;
-  return await channel.messages.fetch(options);
-}
+  const IP_DOMAINS = [
+    "iplogger", "grabify", "blasze", "ipgrabber", "ip-logger", "ipify.org",
+    "ipinfo.io", "ip-api.com", "icanhazip", "ifconfig.me", "checkip.amazonaws",
+    "wtfismyip", "ipgeolocation", "freegeoip", "myip.com", "whatismyip",
+    "grabify.link", "2no.co", "yip.su", "ps3cfw.com"
+  ];
 
-function attachmentsOf(message) {
-  const result = [];
-  const pushAtt = (a, forwarded) => {
-    if (!a) return;
-    const name = a.name || a.filename;
-    const ct = a.contentType || a.content_type;
-    if (!isAllowedFileType(name, ct)) return;
-    if (!a.name && name) try { a.name = name; } catch {}
-    if (!a.url && (a.proxyURL || a.proxy_url)) {
-      try { a.url = a.proxyURL || a.proxy_url; } catch {}
+  const findLine = (testFn) => {
+    for (let i = 0; i < lines.length; i++) {
+      try {
+        if (testFn(lines[i], i)) return i + 1;
+      } catch {}
     }
-    result.push({ attachment: a, forwarded: !!forwarded });
+    return null;
   };
-  for (const a of message.attachments?.values?.() || []) pushAtt(a, false);
-  try {
-    const walk = (comps, attSrc, forwarded) => {
-      if (!Array.isArray(comps)) return;
-      for (const c of comps) {
-        if (!c) continue;
-        if (c.type === 13 && c.file) {
-          const name = String(
-            c.file.name ||
-              c.file.filename ||
-              String(c.file.url || "").replace(/^attachment:\/\//, "") ||
-              "file"
-          );
-          const match = [...(attSrc?.values?.() || [])].find(
-            (x) => (x.name || x.filename) === name
-          );
-          if (match) pushAtt(match, forwarded);
-          else if (c.file.url && String(c.file.url).startsWith("http")) {
-            pushAtt(
-              {
-                name,
-                filename: name,
-                url: c.file.url,
-                proxyURL: c.file.url,
-                size: c.file.size || 0,
-                contentType: c.file.content_type || null
-              },
-              forwarded
-            );
-          }
-        }
-        if (Array.isArray(c.components)) walk(c.components, attSrc, forwarded);
-      }
+
+  const lineIp = findLine((line) => {
+    const l = line.toLowerCase();
+    return IP_DOMAINS.some(d => l.includes(d)) || /https?:\/\/[^\s"'`]*?(?:ip\s*log|grabify|blasze|iplog)/i.test(line);
+  });
+
+  const webhookRe = /https?:\/\/(?:canary\.|ptb\.)?discord(?:app)?\.com\/api\/webhooks\/\d+\/[\w-]+/i;
+  const lineWh = findLine((line) => webhookRe.test(line));
+  const stealHints = /cookie|token|password|pass\b|account|session|robloxsecurity|\.roblosecurity|authorization|steal|exfil|webhook.*send/i;
+  const webhookMalicious = lineWh != null && stealHints.test(raw);
+  const webhookBenign = lineWh != null && !stealHints.test(raw);
+
+  // Script Loader = URL-based script loaders (loadstring+URL / require https)
+  const scriptLoaderPatterns = [
+    /loadstring\s*\(\s*game\s*:\s*HttpGet\s*\(\s*["']https?:\/\//i,
+    /loadstring\s*\(\s*(?:game:GetService\s*\(\s*["']HttpService["']\s*\)\s*:)\s*HttpGet\s*\(\s*["']https?:\/\//i,
+    /(?:loadstring|load)\s*\(\s*["']https?:\/\//i,
+    /require\s*\(\s*["']https?:\/\//i,
+    /loadstring\s*\(\s*(?:game:HttpGet|HttpGet)\s*\(\s*["'][^"']+["']\s*\)\s*\)\s*(?:\(\s*\))?/i,
+  ];
+  const lineScriptLoader = findLine((line) => scriptLoaderPatterns.some(re => re.test(line)));
+
+  // Remote Loader = remote fetch/execute (HttpGet, request, pcall remote) — not the classic URL script-loader one-liner
+  const remoteLoaderPatterns = [
+    /game\s*:\s*HttpGet\s*\(/i,
+    /HttpGet\s*\(\s*["']https?:\/\//i,
+    /HttpService\s*:\s*(?:GetAsync|RequestAsync)\s*\(/i,
+    /syn\.request\s*\(\s*\{[\s\S]*?Url\s*=\s*["']https?:\/\//i,
+    /pcall\s*\(\s*function\s*\(\s*\)\s*[\s\S]{0,200}?HttpGet/i,
+    /local\s+[\w,\s]+\s*=\s*pcall\s*\([\s\S]{0,120}?HttpGet/i,
+    /(?:getgenv|getrenv|getfenv).*loadstring/i,
+    /(?:request|http\.request|fluxus\.request)\s*\(\s*\{[\s\S]*?(?:Url|url)\s*=/i,
+  ];
+  const lineRemote = findLine((line) => {
+    if (scriptLoaderPatterns.some(re => re.test(line))) return false;
+    return remoteLoaderPatterns.some(re => re.test(line));
+  });
+
+  const found = [];
+  if (lineIp != null) {
+    found.push({
+      title: "IP Logger",
+      color: 0xED4245,
+      line: lineIp,
+      description: "A link/URL that steals the target's IP, location, device info, and ISP when clicked. Used for doxxing or harassment."
+    });
+  }
+  if (lineScriptLoader != null) {
+    found.push({
+      title: "Script Loader",
+      color: 0xF26522,
+      line: lineScriptLoader,
+      description: "URL script loader — pulls a script from a link (loadstring + HttpGet URL / require https) and runs it."
+    });
+  }
+  if (lineRemote != null) {
+    found.push({
+      title: "Remote Loader",
+      color: 0xED4245,
+      line: lineRemote,
+      description: "Remote code fetch/execute (HttpGet, request, pcall remote). Runs hidden code from the internet at runtime."
+    });
+  }
+  if (webhookMalicious) {
+    found.push({
+      title: "Discord Webhook",
+      color: 0xED4245,
+      line: lineWh,
+      description: "Sends private data to a scammer's Discord channel (cookies, tokens, IPs, inventory)."
+    });
+  } else if (webhookBenign) {
+    found.push({
+      title: "Discord Webhook",
+      color: 0x5865F2,
+      line: lineWh,
+      description: "Contains a Discord webhook URL. May be logging or data-sending — review before running."
+    });
+  }
+  if (!found.length) {
+    return {
+      title: "Safe",
+      color: 0x57F287,
+      line: null,
+      description: "No IP Logger, Remote Loader, Script Loader, or stealing Webhook found.",
+      detections: []
     };
-    walk(message.components, message.attachments, false);
+  }
+  const title = found.map(f => f.title).join(", ");
+  const color = found.some(f => f.color === 0xED4245) ? 0xED4245 : (found.some(f => f.color === 0xF26522) ? 0xF26522 : found[0].color);
+  const line = found.map(f => f.line).filter(x => x != null)[0] ?? null;
+  const description = found.map(f => f.title + (f.line != null ? " (line " + f.line + ")" : "") + ": " + f.description).join("\n");
+  return { title, color, line, description, detections: found };
+}
+
+
+function buildPreviewText(finalOutput) {
+  const allLines = String(finalOutput || "").split("\n");
+  const previewWords = [];
+  let wordCount = 0, lineCount = 0;
+  for (const line of allLines) {
+    if (lineCount >= 5 || wordCount >= 50) break;
+    const words = line.trim().split(/\s+/).filter(Boolean);
+    for (const w of words) {
+      if (wordCount >= 50) break;
+      previewWords.push(w);
+      wordCount++;
+    }
+    previewWords.push("\n");
+    lineCount++;
+  }
+  let previewText = previewWords.join(" ").replace(/ \n /g, "\n").trim();
+  if (previewText.endsWith("\n")) previewText = previewText.slice(0, -1);
+  if (wordCount >= 50 || lineCount >= 5) previewText += "\n...";
+  if (previewText.length > 1000) previewText = previewText.slice(0, 1000) + "\n...";
+  return previewText;
+}
+
+async function uploadToPastefy(title, content) {
+  const apiKey = process.env.PASTEFY_API_KEY;
+  if (!apiKey) throw new Error("PASTEFY_API_KEY not set — add it in bot env");
+  const headers = { "Content-Type": "application/json", "Authorization": "Bearer " + apiKey };
+  const body = { title: title || "script.lua", content: String(content || "") };
+  let rawUrl = null;
+  try {
+    const pastefyRes = await fetch("https://pastefy.app/api/v2/paste", { method: "POST", headers, body: JSON.stringify(body) });
+    if (pastefyRes.ok) {
+      const data = await pastefyRes.json().catch(() => null);
+      const pid = data?.id || data?._id || data?.paste?.id;
+      if (pid) rawUrl = "https://pastefy.app/" + pid + "/raw";
+    }
   } catch {}
-  for (const s of message.messageSnapshots?.values?.() || []) {
-    for (const a of s.attachments?.values?.() || []) pushAtt(a, true);
+  if (!rawUrl) {
     try {
-      const walk = (comps) => {
-        if (!Array.isArray(comps)) return;
-        for (const c of comps) {
-          if (!c) continue;
-          if (c.type === 13 && c.file) {
-            const name = String(
-              c.file.name ||
-                c.file.filename ||
-                String(c.file.url || "").replace(/^attachment:\/\//, "") ||
-                "file"
-            );
-            const match = [...(s.attachments?.values?.() || [])].find(
-              (x) => (x.name || x.filename) === name
-            );
-            if (match) pushAtt(match, true);
-            else if (c.file.url && String(c.file.url).startsWith("http")) {
-              pushAtt(
-                {
-                  name,
-                  filename: name,
-                  url: c.file.url,
-                  proxyURL: c.file.url,
-                  size: c.file.size || 0,
-                  contentType: c.file.content_type || null
-                },
-                true
-              );
-            }
-          }
-          if (Array.isArray(c.components)) walk(c.components);
-        }
-      };
-      walk(s.components);
+      const v1Res = await fetch("https://pastefy.app/api/v1/paste", { method: "POST", headers, body: JSON.stringify(body) });
+      if (v1Res.ok) {
+        const data = await v1Res.json().catch(() => null);
+        const pid = data?.id || data?._id || data?.paste?.id;
+        if (pid) rawUrl = "https://pastefy.app/" + pid + "/raw";
+      }
     } catch {}
   }
-  return result;
+  if (!rawUrl) throw new Error("Could not get paste URL from Pastefy");
+  return rawUrl;
 }
-
-/** Same logic as main bot scanChannel */
-async function scanChannel(channel) {
-  if (!channel?.isTextBased?.() || !channel.messages) {
-    throw new Error("Not a readable text channel.");
-  }
-  if (runningScans.has(channel.id)) throw new Error("Already scanning.");
-  runningScans.add(channel.id);
-  try {
-    const existingBases = new Set(
-      library.files.map((f) => normalizeBase(f.filename))
-    );
-    const existingFullNames = new Set(
-      library.files.map((f) => normalize(f.filename))
-    );
-    const found = [];
-    let before = null,
-      messages = 0,
-      skippedDup = 0,
-      replacedDup = 0;
-    while (true) {
-      const batch = await fetchMessages(channel, before);
-      if (!batch.size) break;
-      for (const msg of batch.values()) {
-        messages++;
-        for (const item of attachmentsOf(msg)) {
-          const a = item.attachment;
-          const filename = a.name || "unknown_file";
-          const baseName = normalizeBase(filename);
-          const fullName = normalize(filename);
-          const fileSize = Number(a.size || 0);
-          const url = a.url || a.proxyURL || a.proxy_url;
-          if (!baseName || !url) continue;
-          if (fileSize === 36) continue;
-          const isDupBase = existingBases.has(baseName);
-          const isDupFull = existingFullNames.has(fullName);
-          if (isDupBase || isDupFull) {
-            const dead = library.files.filter(
-              (f) =>
-                (normalizeBase(f.filename) === baseName ||
-                  normalize(f.filename) === fullName) &&
-                Number(f.size || 0) === 36
-            );
-            if (dead.length) {
-              library.files = library.files.filter((f) => !dead.includes(f));
-              replacedDup++;
-            } else {
-              skippedDup++;
-              continue;
-            }
-          }
-          existingBases.add(baseName);
-          existingFullNames.add(fullName);
-          found.push({
-            id: idForFile(),
-            filename,
-            url,
-            size: fileSize,
-            contentType: a.contentType || null,
-            channelId: msg.channelId,
-            messageId: msg.id,
-            attachmentId: String(a.id),
-            forwarded: item.forwarded,
-            createdTimestamp: msg.createdTimestamp || Date.now(),
-            scannedAt: Date.now()
-          });
-        }
-      }
-      const oldest = batch.last();
-      if (!oldest || batch.size < 100) break;
-      before = oldest.id;
-    }
-    library.files.push(...found);
-    library.files.sort(
-      (a, b) =>
-        Number(a.createdTimestamp || 0) - Number(b.createdTimestamp || 0)
-    );
-    saveLibrary();
-    return {
-      messages,
-      found: found.length,
-      replaced: replacedDup,
-      skipped: skippedDup,
-      total: library.files.length
-    };
-  } finally {
-    runningScans.delete(channel.id);
-  }
-}
-
-function indexMessageFiles(msg) {
-  if (!msg) return 0;
-  const existingBases = new Set(
-    library.files.map((f) => normalizeBase(f.filename))
-  );
-  const existingFullNames = new Set(
-    library.files.map((f) => normalize(f.filename))
-  );
-  const found = [];
-  for (const item of attachmentsOf(msg)) {
-    const a = item.attachment;
-    const filename = a.name || "unknown_file";
-    const baseName = normalizeBase(filename);
-    const fullName = normalize(filename);
-    const fileSize = Number(a.size || 0);
-    const url = a.url || a.proxyURL || a.proxy_url;
-    if (!baseName || !url) continue;
-    if (fileSize === 36) continue;
-    if (existingBases.has(baseName) || existingFullNames.has(fullName)) {
-      const before = library.files.length;
-      library.files = library.files.filter((f) => {
-        const same =
-          normalizeBase(f.filename) === baseName ||
-          normalize(f.filename) === fullName;
-        if (same && Number(f.size || 0) === 36) return false;
-        return true;
-      });
-      if (library.files.length === before) continue;
-    }
-    existingBases.add(baseName);
-    existingFullNames.add(fullName);
-    found.push({
-      id: idForFile(),
-      filename,
-      url,
-      size: fileSize,
-      contentType: a.contentType || null,
-      channelId: msg.channelId,
-      messageId: msg.id,
-      attachmentId: String(a.id),
-      forwarded: item.forwarded,
-      createdTimestamp: msg.createdTimestamp || Date.now(),
-      scannedAt: Date.now()
-    });
-  }
-  if (!found.length) return 0;
-  library.files.push(...found);
-  library.files.sort(
-    (a, b) =>
-      Number(a.createdTimestamp || 0) - Number(b.createdTimestamp || 0)
-  );
-  saveLibrary();
-  return found.length;
-}
-
-function findFiles(query) {
-  query = normalize(query);
-  if (!query) return [];
-  const tokens = query.split(" ").filter(Boolean);
-  return library.files
-    .filter((file) => {
-      if (Number(file.size || 0) === 36) return false;
-      if (!file.url && !file.channelId) return false;
-      if (!isAllowedFileType(file.filename, file.contentType)) return false;
-      const name = normalize(file.filename);
-      const hasTok = (tok) => {
-        const padded = " " + name + " ";
-        return padded.includes(" " + tok + " ") || name.includes(tok);
-      };
-      if (tokens.length) return tokens.every(hasTok);
-      return hasTok(query);
-    })
-    .sort((a, b) => {
-      const na = normalize(a.filename);
-      const nb = normalize(b.filename);
-      let sa = 0,
-        sb = 0;
-      if (na === query) sa += 5000;
-      if (nb === query) sb += 5000;
-      if (na.startsWith(query)) sa += 2000;
-      if (nb.startsWith(query)) sb += 2000;
-      return sb - sa;
-    });
-}
-
-function getFile(id) {
-  const f =
-    library.files.find((file) => file.id === String(id || "").trim()) || null;
-  if (f && Number(f.size || 0) === 36) return null;
-  return f;
-}
-
-async function getFreshUrl(file) {
-  if (!file) return null;
-  try {
-    if (file.channelId && file.messageId) {
-      const ch = await client.channels.fetch(file.channelId).catch(() => null);
-      if (ch?.messages) {
-        const orig = await ch.messages
-          .fetch(file.messageId)
-          .catch(() => null);
-        if (orig) {
-          let fresh = null;
-          if (file.attachmentId && orig.attachments?.get) {
-            fresh = orig.attachments.get(file.attachmentId);
-          }
-          if (!fresh && orig.attachments?.size) {
-            for (const a of orig.attachments.values()) {
-              if ((a.name || a.filename) === file.filename) {
-                fresh = a;
-                break;
-              }
-            }
-          }
-          if (fresh?.url) {
-            const sz = Number(fresh.size || 0);
-            if (sz === 36) return null;
-            file.url = fresh.url;
-            file.size = sz || file.size;
-            saveLibrary();
-            return fresh.url;
-          }
-        }
-      }
-    }
-  } catch (e) {
-    console.warn("⚠️ getFreshUrl:", e.message?.slice?.(0, 100) || e);
-  }
-  return file.url || null;
-}
-
-function buildFinderV2Payload({ listLines, pageLabel, actionRow }) {
-  const listText = (listLines || []).join("\n");
-  let content = `## Finder Source Results\n${listText}`;
-  if (pageLabel) content += `\n\n-# ${pageLabel}`;
-  const children = [{ type: 10, content: content.slice(0, 3900) }];
-  children.push({ type: 14, divider: true, spacing: 1 });
-  if (actionRow) {
-    children.push({
-      type: 1,
-      components: actionRow.components.map((b) => ({
-        type: 2,
-        style: b.data.style,
-        label: b.data.label,
-        custom_id: b.data.custom_id,
-        disabled: !!b.data.disabled
-      }))
-    });
-  }
-  return {
-    flags: IS_COMPONENTS_V2,
-    components: [{ type: 17, accent_color: ACCENT, components: children }]
-  };
-}
-
-async function replyV2(message, payload) {
-  const base = {
-    ...payload,
-    allowedMentions: { repliedUser: false, parse: [] }
-  };
-  try {
-    if (message?._interaction) {
-      const inter = message._interaction;
-      if (inter.deferred || inter.replied) return await inter.editReply(base);
-      return await inter.reply({ ...base, ephemeral: false });
-    }
-    return await message.channel.send({
-      ...base,
-      reply: message.id
-        ? { messageReference: message.id, failIfNotExists: false }
-        : undefined
-    });
-  } catch {
-    try {
-      if (message?._interaction) return await message._interaction.editReply(base);
-      return await message.channel.send(base);
-    } catch (e) {
-      throw e;
-    }
-  }
-}
-
-function proxyMsg(interaction, content) {
-  return {
-    id: interaction.id,
-    content: content || "",
-    author: interaction.user,
-    member: interaction.member,
-    channel: interaction.channel,
-    channelId: interaction.channelId,
-    guild: interaction.guild,
-    guildId: interaction.guildId,
-    client: interaction.client,
-    attachments: { size: 0, values: () => [].values() },
-    reference: null,
-    _interaction: interaction,
-    reply: (...args) => interaction.editReply(...args),
-    delete: async () => {}
-  };
-}
-
-const paginationMenus = new Map();
 
 const client = new Client({
   intents: [
@@ -742,47 +777,28 @@ const client = new Client({
 });
 
 const commands = [
-  new SlashCommandBuilder()
-    .setName("find")
-    .setDescription("Search a file by its name.")
-    .addStringOption((o) =>
-      o.setName("query").setDescription("File name to search.").setRequired(true)
-    )
-    .toJSON(),
-  new SlashCommandBuilder()
-    .setName("get")
-    .setDescription("Get the file using its ID.")
-    .addStringOption((o) =>
-      o.setName("id").setDescription("File ID.").setRequired(true)
-    )
-    .toJSON(),
-  new SlashCommandBuilder()
-    .setName("clean")
-    .setDescription("Clean a script (Clean V1).")
-    .addAttachmentOption((o) =>
-      o.setName("file").setDescription("Attach a .lua, .luau, or .txt file.").setRequired(false)
-    )
-    .addStringOption((o) =>
-      o.setName("url").setDescription("Script URL.").setRequired(false)
-    )
-    .toJSON(),
-  new SlashCommandBuilder()
-    .setName("setup")
-    .setDescription("Setup this server for the finder bot.")
-    .addChannelOption((o) =>
-      o
-        .setName("channel")
-        .setDescription("Set Channel — members can only use commands here.")
-        .addChannelTypes(ChannelType.GuildText)
-        .setRequired(true)
-    )
-    .toJSON()
+  new SlashCommandBuilder().setName("find").setDescription("Search a file by its name.")
+    .addStringOption(o => o.setName("query").setDescription("File name to search.").setRequired(true)).toJSON(),
+  new SlashCommandBuilder().setName("get").setDescription("Get the file using its ID.")
+    .addStringOption(o => o.setName("id").setDescription("File ID.").setRequired(true)).toJSON(),
+  new SlashCommandBuilder().setName("clean").setDescription("Clean a script.")
+    .addAttachmentOption(o => o.setName("file").setDescription("Attach a .lua, .luau, or .txt file.").setRequired(false))
+    .addStringOption(o => o.setName("url").setDescription("Script URL.").setRequired(false)).toJSON(),
+  new SlashCommandBuilder().setName("detect").setDescription("Detect a risk in the file.")
+    .addAttachmentOption(o => o.setName("file").setDescription("Attach a .lua, .luau, or .txt file.").setRequired(false))
+    .addStringOption(o => o.setName("url").setDescription("Script URL.").setRequired(false)).toJSON(),
+  new SlashCommandBuilder().setName("upload").setDescription("Upload your file to pastefy.")
+    .addAttachmentOption(o => o.setName("file").setDescription("Attach a .lua, .luau, or .txt file.").setRequired(false))
+    .addStringOption(o => o.setName("url").setDescription("Script URL.").setRequired(false)).toJSON(),
+  new SlashCommandBuilder().setName("setup").setDescription("Setup this server for the finder bot.")
+    .addChannelOption(o => o.setName("channel").setDescription("Set Channel — members can only use commands here.")
+      .addChannelTypes(ChannelType.GuildText).setRequired(true)).toJSON()
 ];
 
 async function registerCommands() {
   const rest = new REST({ version: "10" }).setToken(TOKEN);
   await rest.put(Routes.applicationCommands(CLIENT_ID), { body: commands });
-  console.log("✅ Commands registered: find, get, clean, setup");
+  console.log("✅ Commands registered: find, get, clean, detect, upload, setup");
 }
 
 function canMemberUseHere(interactionOrMsg) {
@@ -790,268 +806,193 @@ function canMemberUseHere(interactionOrMsg) {
   const user = interactionOrMsg.user || interactionOrMsg.author;
   const channelId = interactionOrMsg.channelId || interactionOrMsg.channel?.id;
   if (!guild || !user) return { ok: false, reason: "❌ guild only." };
-  if (isBotOwner(user.id) || isGuildOwner(interactionOrMsg.member, guild)) {
-    return { ok: true };
-  }
+  if (isBotOwner(user.id) || isGuildOwner(interactionOrMsg.member, guild)) return { ok: true };
   const cfg = loadGuildConfig(guild.id);
   if (!cfg.allowedChannelId) {
-    return {
-      ok: false,
-      reason:
-        "❌ this server is not set up. Ask the server owner to run `/setup`."
-    };
+    return { ok: false, reason: "❌ this server is not set up. Ask the server owner to run `/setup`." };
   }
   if (String(channelId) !== String(cfg.allowedChannelId)) {
-    return {
-      ok: false,
-      reason: `❌ go to <#${cfg.allowedChannelId}> to use commands.`
-    };
+    return { ok: false, reason: `❌ go to <#${cfg.allowedChannelId}> to use commands.` };
   }
   return { ok: true };
 }
 
-
-async function downloadTextFromUrl(url) {
-  const res = await fetch(url, {
-    headers: { "User-Agent": "Mozilla/5.0" },
-    redirect: "follow"
-  });
-  if (!res.ok) throw new Error("HTTP " + res.status);
-  return await res.text();
-}
-
-async function resolveScriptForClean(msg, urlOpt, fileAtt) {
-  // attachment on slash
+async function resolveScriptBody(msg, urlOpt, fileAtt) {
   if (fileAtt?.url) {
-    const name = fileAtt.name || "script.lua";
-    const body = await downloadTextFromUrl(fileAtt.url);
-    return { name, body };
+    return { name: fileAtt.name || "script.lua", body: await downloadTextFromUrl(fileAtt.url) };
   }
-  // url option
   if (urlOpt) {
     let u = String(urlOpt).trim();
     const m = u.match(/https?:\/\/[^\s"'`\)\]]+/i);
     if (m) u = m[0];
     u = u.replace(/^(https?:\/\/pastefy\.app\/[A-Za-z0-9]+)\/?$/i, "$1/raw");
-    const body = await downloadTextFromUrl(u);
-    return { name: "clean.lua", body };
+    return { name: "script.lua", body: await downloadTextFromUrl(u) };
   }
-  // reply / forward attachments
-  if (msg.reference?.messageId || msg._interaction) {
-    // prefix path: collect from reply via channel fetch
+  if (msg.attachments?.size) {
+    for (const a of msg.attachments.values()) {
+      const n = a.name || "";
+      if (!/\.(lua|luau|txt)$/i.test(n)) continue;
+      return { name: n, body: await downloadTextFromUrl(a.url) };
+    }
+  }
+  if (msg.reference?.messageId) {
+    const ref = await msg.channel.messages.fetch(msg.reference.messageId).catch(() => null);
+    if (ref) {
+      for (const item of attachmentsOf(ref)) {
+        const a = item.attachment;
+        const n = a.name || a.filename || "";
+        if (!/\.(lua|luau|txt)$/i.test(n)) continue;
+        const u = a.url || a.proxyURL || a.proxy_url;
+        if (!u) continue;
+        return { name: n, body: await downloadTextFromUrl(u) };
+      }
+      for (const a of ref.attachments?.values?.() || []) {
+        const n = a.name || "";
+        if (!/\.(lua|luau|txt)$/i.test(n)) continue;
+        return { name: n, body: await downloadTextFromUrl(a.url) };
+      }
+    }
   }
   return null;
 }
 
-async function runCleanV1OnText(name, body) {
-  const cleaned = cleanLuaScript(body);
-  const outName = String(name || "clean.lua").replace(/[^\w.\-]+/g, "_");
-  const safeName = /\.(lua|luau|txt)$/i.test(outName) ? outName : outName + ".lua";
+function buildCleanResultPayload(cleaned) {
+  const previewText = buildPreviewText(cleaned);
+  const previewBody = "### File Preview\n```lua\n" + previewText + "\n```";
+  const fileBuf = Buffer.from(String(cleaned).replace(/^\uFEFF/, ""), "utf-8");
+  const file = new AttachmentBuilder(fileBuf, { name: "clean.lua" });
   return {
-    cleaned,
-    file: new AttachmentBuilder(Buffer.from(cleaned || "", "utf8"), { name: safeName })
+    flags: IS_COMPONENTS_V2,
+    files: [file],
+    components: [{
+      type: 17,
+      accent_color: ACCENT,
+      components: [
+        { type: 10, content: previewBody.slice(0, 3900) },
+        { type: 14, divider: true, spacing: SEPARATOR_SPACING_SMALL },
+        { type: 13, file: { url: "attachment://clean.lua" } }
+      ]
+    }]
   };
 }
-
 
 async function handleClean(msg, urlOpt, fileAtt) {
   const gate = canMemberUseHere(msg);
   if (!gate.ok) {
-    await replyV2(msg, {
-      flags: IS_COMPONENTS_V2,
-      components: [{
-        type: 17,
-        accent_color: ACCENT,
-        components: [{ type: 10, content: "### Input Error\n" + gate.reason }]
-      }]
-    }).catch(() => {});
+    await replyV2(msg, { flags: IS_COMPONENTS_V2, components: [{ type: 17, accent_color: ACCENT, components: [{ type: 10, content: "### Input Error\n" + gate.reason }] }] }).catch(() => {});
     return;
   }
-
-  // loading on same message
-  await replyV2(msg, {
-    flags: IS_COMPONENTS_V2,
-    components: [{
-      type: 17,
-      accent_color: ACCENT,
-      components: [{ type: 10, content: "### Cleaning...\n⏳ Processing..." }]
-    }]
-  }).catch(() => {});
-
+  await replyV2(msg, { flags: IS_COMPONENTS_V2, components: [{ type: 17, accent_color: ACCENT, components: [{ type: 10, content: "### Cleaning...\n⏳ Processing..." }] }] }).catch(() => {});
   try {
-    let name = "clean.lua";
-    let body = null;
-
-    if (fileAtt?.url) {
-      name = fileAtt.name || name;
-      body = await downloadTextFromUrl(fileAtt.url);
-    } else if (urlOpt) {
-      let u = String(urlOpt).trim();
-      const m = u.match(/https?:\/\/[^\s"'`\)\]]+/i);
-      if (m) u = m[0];
-      u = u.replace(/^(https?:\/\/pastefy\.app\/[A-Za-z0-9]+)\/?$/i, "$1/raw");
-      body = await downloadTextFromUrl(u);
-    } else if (msg.reference?.messageId) {
-      const ref = await msg.channel.messages.fetch(msg.reference.messageId).catch(() => null);
-      if (ref) {
-        for (const item of attachmentsOf(ref)) {
-          const a = item.attachment;
-          const n = a.name || a.filename || "";
-          if (!/\.(lua|luau|txt)$/i.test(n)) continue;
-          const u = a.url || a.proxyURL || a.proxy_url;
-          if (!u) continue;
-          body = await downloadTextFromUrl(u);
-          name = n;
-          break;
-        }
-      }
-    }
-
-    // also check msg attachments (prefix with file)
-    if (!body && msg.attachments?.size) {
-      for (const a of msg.attachments.values()) {
-        const n = a.name || "";
-        if (!/\.(lua|luau|txt)$/i.test(n)) continue;
-        body = await downloadTextFromUrl(a.url);
-        name = n;
-        break;
-      }
-    }
-
-    if (!body || !String(body).trim()) {
-      await replyV2(msg, {
-        flags: IS_COMPONENTS_V2,
-        components: [{
-          type: 17,
-          accent_color: ACCENT,
-          components: [{
-            type: 10,
-            content: "### Input Error\n**Tips:**\n- Attach a `.lua`, `.luau`, or `.txt` file, or provide a URL, or reply to a file."
-          }]
-        }]
-      }).catch(() => {});
+    const resolved = await resolveScriptBody(msg, urlOpt, fileAtt);
+    if (!resolved?.body?.trim()) {
+      await replyV2(msg, { flags: IS_COMPONENTS_V2, components: [{ type: 17, accent_color: ACCENT, components: [{ type: 10, content: "### Input Error\n**Tips:**\n- Attach a `.lua`, `.luau`, or `.txt` file, or provide a URL, or reply to a file." }] }] }).catch(() => {});
       return;
     }
-
-    const { file } = await runCleanV1OnText(name, body);
-    // result — edit same message
-    if (msg._interaction) {
-      await msg._interaction.editReply({
-        flags: IS_COMPONENTS_V2,
-        files: [file],
-        components: [{
-          type: 17,
-          accent_color: ACCENT,
-          components: [
-            { type: 10, content: "### Clean V1\nDone." },
-            { type: 14, divider: true, spacing: 1 },
-            { type: 13, file: { url: "attachment://" + file.name } }
-          ]
-        }]
-      }).catch(async () => {
-        await msg._interaction.editReply({ files: [file] }).catch(() => {});
-      });
-    } else {
-      await replyV2(msg, {
-        flags: IS_COMPONENTS_V2,
-        files: [file],
-        components: [{
-          type: 17,
-          accent_color: ACCENT,
-          components: [
-            { type: 10, content: "### Clean V1\nDone." },
-            { type: 14, divider: true, spacing: 1 },
-            { type: 13, file: { url: "attachment://" + file.name } }
-          ]
-        }]
-      }).catch(async () => {
-        await msg.channel.send({ files: [file] }).catch(() => {});
-      });
-    }
+    const cleaned = cleanLuaScript(resolved.body);
+    if (!cleaned || !String(cleaned).trim()) throw new Error("empty output after clean");
+    await replyV2(msg, buildCleanResultPayload(cleaned)).catch(() => {});
   } catch (e) {
+    await replyV2(msg, { flags: IS_COMPONENTS_V2, components: [{ type: 17, accent_color: ACCENT, components: [{ type: 10, content: "### Input Error\nFailed: " + String(e.message || e).slice(0, 120) }] }] }).catch(() => {});
+  }
+}
+
+async function handleDetect(msg, urlOpt, fileAtt) {
+  const gate = canMemberUseHere(msg);
+  if (!gate.ok) {
+    await replyV2(msg, { flags: IS_COMPONENTS_V2, components: [{ type: 17, accent_color: ACCENT, components: [{ type: 10, content: "### Input Error\n" + gate.reason }] }] }).catch(() => {});
+    return;
+  }
+  await replyV2(msg, { flags: IS_COMPONENTS_V2, components: [{ type: 17, accent_color: ACCENT, components: [{ type: 10, content: "### Detecting...\n⏳ Processing..." }] }] }).catch(() => {});
+  try {
+    const resolved = await resolveScriptBody(msg, urlOpt, fileAtt);
+    if (!resolved?.body?.trim()) {
+      await replyV2(msg, { flags: IS_COMPONENTS_V2, components: [{ type: 17, accent_color: ACCENT, components: [{ type: 10, content: "### Input Error\n**Tips:**\n- Attach a `.lua`, `.luau`, or `.txt` file, or provide a URL, or reply to a file." }] }] }).catch(() => {});
+      return;
+    }
+    const result = detectThreatAnalysis(resolved.body);
+    const accent = result.color || ACCENT;
+    let body = `## Detected: ${result.title}`;
+    if (result.line != null) body += `\n**Line: ${result.line}**`;
+    if (result.description) body += `\n${result.description}`;
+    const detText = [
+      "-- Detected by Prince Finder Bot",
+      "Detected: " + result.title,
+      result.line != null ? "Line: " + result.line : null,
+      result.description || "",
+      "",
+      "--- source preview ---",
+      String(resolved.body).split("\n").slice(0, 40).join("\n")
+    ].filter(x => x != null).join("\n");
+    const detFile = new AttachmentBuilder(Buffer.from(detText, "utf8"), { name: "detected.lua" });
     await replyV2(msg, {
       flags: IS_COMPONENTS_V2,
-      components: [{
-        type: 17,
-        accent_color: ACCENT,
-        components: [{
-          type: 10,
-          content: "### Input Error\nFailed: " + String(e.message || e).slice(0, 120)
-        }]
-      }]
+      files: [detFile],
+      components: [{ type: 17, accent_color: accent, components: [
+        { type: 10, content: body.slice(0, 3900) },
+        { type: 14, divider: true, spacing: SEPARATOR_SPACING_SMALL },
+        { type: 13, file: { url: "attachment://detected.lua" } }
+      ]}]
     }).catch(() => {});
+  } catch (e) {
+    await replyV2(msg, { flags: IS_COMPONENTS_V2, components: [{ type: 17, accent_color: ACCENT, components: [{ type: 10, content: "### Input Error\nFailed: " + String(e.message || e).slice(0, 120) }] }] }).catch(() => {});
+  }
+}
+
+async function handleUpload(msg, urlOpt, fileAtt) {
+  const gate = canMemberUseHere(msg);
+  if (!gate.ok) {
+    await replyV2(msg, { flags: IS_COMPONENTS_V2, components: [{ type: 17, accent_color: ACCENT, components: [{ type: 10, content: "### Input Error\n" + gate.reason }] }] }).catch(() => {});
+    return;
+  }
+  await replyV2(msg, { flags: IS_COMPONENTS_V2, components: [{ type: 17, accent_color: ACCENT, components: [{ type: 10, content: "### Uploading...\n⏳ Processing..." }] }] }).catch(() => {});
+  try {
+    const resolved = await resolveScriptBody(msg, urlOpt, fileAtt);
+    if (!resolved?.body?.trim()) {
+      await replyV2(msg, { flags: IS_COMPONENTS_V2, components: [{ type: 17, accent_color: ACCENT, components: [{ type: 10, content: "### Input Error\n**Tips:**\n- Attach a `.lua`, `.luau`, or `.txt` file, or provide a URL, or reply to a file." }] }] }).catch(() => {});
+      return;
+    }
+    const rawUrl = await uploadToPastefy(resolved.name || "script.lua", resolved.body);
+    const loadstring = 'loadstring(game:HttpGet("' + rawUrl + '"))()';
+    const body = "**PC COPY:**\n```lua\n" + loadstring + "\n```\n\n**MOBILE COPY:**\n`" + loadstring + "`";
+    await replyV2(msg, {
+      flags: IS_COMPONENTS_V2,
+      components: [{ type: 17, accent_color: ACCENT, components: [{ type: 10, content: body.slice(0, 3900) }] }]
+    }).catch(() => {});
+  } catch (e) {
+    await replyV2(msg, { flags: IS_COMPONENTS_V2, components: [{ type: 17, accent_color: ACCENT, components: [{ type: 10, content: "### Input Error\nFailed: " + String(e.message || e).slice(0, 120) }] }] }).catch(() => {});
   }
 }
 
 async function handleFind(msg, query) {
   const gate = canMemberUseHere(msg);
   if (!gate.ok) {
-    await replyV2(msg, {
-      flags: IS_COMPONENTS_V2,
-      components: [{
-        type: 17,
-        accent_color: ACCENT,
-        components: [{ type: 10, content: "### Input Error\n" + gate.reason }]
-      }]
-    }).catch(() => {});
+    await replyV2(msg, { flags: IS_COMPONENTS_V2, components: [{ type: 17, accent_color: ACCENT, components: [{ type: 10, content: "### Input Error\n" + gate.reason }] }] }).catch(() => {});
     return;
   }
   query = String(query || "").trim();
   if (!query) {
-    await replyV2(msg, {
-      flags: IS_COMPONENTS_V2,
-      components: [{
-        type: 17,
-        accent_color: ACCENT,
-        components: [{ type: 10, content: "### Input Error\nUsage: `/find query:`" }]
-      }]
-    }).catch(() => {});
+    await replyV2(msg, { flags: IS_COMPONENTS_V2, components: [{ type: 17, accent_color: ACCENT, components: [{ type: 10, content: "### Input Error\nUsage: `/find query:`" }] }] }).catch(() => {});
     return;
   }
   const results = findFiles(query);
   if (!results.length) {
-    await replyV2(msg, {
-      flags: IS_COMPONENTS_V2,
-      components: [{
-        type: 17,
-        accent_color: ACCENT,
-        components: [{ type: 10, content: "❌ no found." }]
-      }]
-    }).catch(() => {});
+    await replyV2(msg, { flags: IS_COMPONENTS_V2, components: [{ type: 17, accent_color: ACCENT, components: [{ type: 10, content: "❌ no found." }] }] }).catch(() => {});
     return;
   }
   const perPage = 8;
   const totalPages = Math.ceil(results.length / perPage);
   const pageItems = results.slice(0, perPage);
-  const listLines = pageItems.map(
-    (f) => `> \`${finderDisplayName(f.filename)}\` — ID: \`${f.id}\``
-  );
+  const listLines = pageItems.map((f) => `> \`${finderDisplayName(f.filename)}\` — ID: \`${f.id}\``);
   const row = new ActionRowBuilder().addComponents(
-    new ButtonBuilder()
-      .setCustomId("prev_page")
-      .setLabel("Back")
-      .setStyle(ButtonStyle.Secondary)
-      .setDisabled(true),
-    new ButtonBuilder()
-      .setCustomId("next_page")
-      .setLabel("Next")
-      .setStyle(ButtonStyle.Success)
-      .setDisabled(totalPages <= 1)
+    new ButtonBuilder().setCustomId("prev_page").setLabel("Back").setStyle(ButtonStyle.Secondary).setDisabled(true),
+    new ButtonBuilder().setCustomId("next_page").setLabel("Next").setStyle(ButtonStyle.Success).setDisabled(totalPages <= 1)
   );
-  const v2 = buildFinderV2Payload({
-    listLines,
-    pageLabel: `Pages 1/${totalPages}`,
-    actionRow: row
-  });
-  const sent = await replyV2(msg, v2).catch(() => null);
+  const sent = await replyV2(msg, buildFinderV2Payload({ listLines, pageLabel: `Pages 1/${totalPages}`, actionRow: row })).catch(() => null);
   if (sent) {
     paginationMenus.set(String(msg.author?.id || msg.user?.id), {
-      results,
-      page: 1,
-      totalPages,
-      messageId: sent.id,
-      authorId: String(msg.author?.id || msg.user?.id),
-      createdAt: Date.now()
+      results, page: 1, totalPages, messageId: sent.id,
+      authorId: String(msg.author?.id || msg.user?.id), createdAt: Date.now()
     });
   }
 }
@@ -1059,94 +1000,32 @@ async function handleFind(msg, query) {
 async function handleGet(msg, idRaw) {
   const gate = canMemberUseHere(msg);
   if (!gate.ok) {
-    await replyV2(msg, {
-      flags: IS_COMPONENTS_V2,
-      components: [{
-        type: 17,
-        accent_color: ACCENT,
-        components: [{ type: 10, content: "### Input Error\n" + gate.reason }]
-      }]
-    }).catch(() => {});
+    await replyV2(msg, { flags: IS_COMPONENTS_V2, components: [{ type: 17, accent_color: ACCENT, components: [{ type: 10, content: "### Input Error\n" + gate.reason }] }] }).catch(() => {});
     return;
   }
-  const ids = String(idRaw || "")
-    .split(/[\s,]+/)
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const ids = String(idRaw || "").split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
   if (!ids.length || ids.length > 1) {
-    await replyV2(msg, {
-      flags: IS_COMPONENTS_V2,
-      components: [{
-        type: 17,
-        accent_color: ACCENT,
-        components: [{
-          type: 10,
-          content:
-            "### ID Error\n**Tips:**\n- Try to find available ID or maybe the ID you put is no longer available.\n- Put the ID that working."
-        }]
-      }]
-    }).catch(() => {});
+    await replyV2(msg, { flags: IS_COMPONENTS_V2, components: [{ type: 17, accent_color: ACCENT, components: [{ type: 10, content: "### ID Error\n**Tips:**\n- Try to find available ID or maybe the ID you put is no longer available.\n- Put the ID that working." }] }] }).catch(() => {});
     return;
   }
   const file = getFile(ids[0]);
   if (!file) {
-    await replyV2(msg, {
-      flags: IS_COMPONENTS_V2,
-      components: [{
-        type: 17,
-        accent_color: ACCENT,
-        components: [{
-          type: 10,
-          content:
-            "### ID Error\n**Tips:**\n- Try to find available ID or maybe the ID you put is no longer available.\n- Put the ID that working."
-        }]
-      }]
-    }).catch(() => {});
+    await replyV2(msg, { flags: IS_COMPONENTS_V2, components: [{ type: 17, accent_color: ACCENT, components: [{ type: 10, content: "### ID Error\n**Tips:**\n- Try to find available ID or maybe the ID you put is no longer available.\n- Put the ID that working." }] }] }).catch(() => {});
     return;
   }
   const url = (await getFreshUrl(file)) || file.url;
   if (!url) {
-    await replyV2(msg, {
-      flags: IS_COMPONENTS_V2,
-      components: [{
-        type: 17,
-        accent_color: ACCENT,
-        components: [{
-          type: 10,
-          content:
-            "### ID Error\n**Tips:**\n- Try to find available ID or maybe the ID you put is no longer available.\n- Put the ID that working."
-        }]
-      }]
-    }).catch(() => {});
+    await replyV2(msg, { flags: IS_COMPONENTS_V2, components: [{ type: 17, accent_color: ACCENT, components: [{ type: 10, content: "### ID Error\n**Tips:**\n- Try to find available ID or maybe the ID you put is no longer available.\n- Put the ID that working." }] }] }).catch(() => {});
     return;
   }
   try {
     if (msg._interaction) {
-      await msg._interaction.editReply({
-        content: null,
-        components: [],
-        files: [{ attachment: url, name: file.filename || "file" }]
-      });
+      await msg._interaction.editReply({ content: null, components: [], files: [{ attachment: url, name: file.filename || "file" }] });
     } else {
-      await msg.channel.send({
-        files: [{ attachment: url, name: file.filename || "file" }],
-        reply: { messageReference: msg.id, failIfNotExists: false }
-      });
+      await msg.channel.send({ files: [{ attachment: url, name: file.filename || "file" }], reply: { messageReference: msg.id, failIfNotExists: false } });
     }
   } catch (e) {
-    await replyV2(msg, {
-      flags: IS_COMPONENTS_V2,
-      components: [{
-        type: 17,
-        accent_color: ACCENT,
-        components: [{
-          type: 10,
-          content:
-            "### Input Error\nFailed to send file: " +
-            String(e.message || e).slice(0, 100)
-        }]
-      }]
-    }).catch(() => {});
+    await replyV2(msg, { flags: IS_COMPONENTS_V2, components: [{ type: 17, accent_color: ACCENT, components: [{ type: 10, content: "### Input Error\nFailed to send file: " + String(e.message || e).slice(0, 100) }] }] }).catch(() => {});
   }
 }
 
@@ -1157,104 +1036,51 @@ client.once("clientReady", async () => {
   console.log("📚 Public files:", library.files.length);
   console.log("👑 Owner:", OWNER_ID);
   console.log("==========================================");
-  try {
-    await registerCommands();
-  } catch (e) {
-    console.error("❌ register:", e.message);
-  }
+  try { await registerCommands(); } catch (e) { console.error("❌ register:", e.message); }
 });
 client.once("ready", async () => {
   if (!client.user) return;
   console.log("✅ ready:", client.user.tag);
-  try {
-    await registerCommands();
-  } catch {}
+  try { await registerCommands(); } catch {}
 });
 
 client.on("interactionCreate", async (interaction) => {
   try {
     if (interaction.isChatInputCommand()) {
       if (interaction.commandName === "setup") {
-        if (!interaction.guild) {
-          return interaction.reply({ content: "❌ guild only.", ephemeral: true });
-        }
-        if (
-          !isBotOwner(interaction.user.id) &&
-          !isGuildOwner(interaction.member, interaction.guild)
-        ) {
-          return interaction.reply({
-            content: "❌ only the **server owner** can use `/setup`.",
-            ephemeral: true
-          });
+        if (!interaction.guild) return interaction.reply({ content: "❌ guild only.", ephemeral: true });
+        if (!isBotOwner(interaction.user.id) && !isGuildOwner(interaction.member, interaction.guild)) {
+          return interaction.reply({ content: "❌ only the **server owner** can use `/setup`.", ephemeral: true });
         }
         const ch = interaction.options.getChannel("channel");
         if (!ch || ch.type !== ChannelType.GuildText) {
-          return interaction.reply({
-            content: "❌ pick a text channel.",
-            ephemeral: true
-          });
+          return interaction.reply({ content: "❌ pick a text channel.", ephemeral: true });
         }
         const cfg = loadGuildConfig(interaction.guildId);
         cfg.allowedChannelId = ch.id;
         saveGuildConfig(interaction.guildId, cfg);
         return interaction.reply({
           flags: IS_COMPONENTS_V2,
-          components: [{
-            type: 17,
-            accent_color: ACCENT,
-            components: [{
-              type: 10,
-              content:
-                "### Setup complete\nMembers can use `/find` & `/get` only in <#" +
-                ch.id +
-                ">.\nPublic library files: **" +
-                library.files.length +
-                "**\n-# Same public files for everyone."
-            }]
-          }]
+          components: [{ type: 17, accent_color: ACCENT, components: [{ type: 10, content: "### Setup complete\nMembers can use commands only in <#" + ch.id + ">.\nPublic library files: **" + library.files.length + "**" }] }]
         });
       }
-
-      
-      if (interaction.commandName === "clean") {
-        await interaction.deferReply({ ephemeral: false }).catch(() => {});
-        const fileAtt = interaction.options.getAttachment("file");
-        const urlOpt = interaction.options.getString("url") || "";
-        const msg = proxyMsg(interaction, "/clean");
-        await handleClean(msg, urlOpt, fileAtt);
-        return;
-      }
-
-      if (interaction.commandName === "find") {
-        await interaction.deferReply({ ephemeral: false }).catch(() => {});
-        const query = interaction.options.getString("query") || "";
-        await handleFind(proxyMsg(interaction, "/find " + query), query);
-        return;
-      }
-
-      if (interaction.commandName === "get") {
-        await interaction.deferReply({ ephemeral: false }).catch(() => {});
-        const id = interaction.options.getString("id") || "";
-        await handleGet(proxyMsg(interaction, "/get " + id), id);
-        return;
-      }
+      await interaction.deferReply({ ephemeral: false }).catch(() => {});
+      const msg = proxyMsg(interaction, "/" + interaction.commandName);
+      if (interaction.commandName === "find") await handleFind(msg, interaction.options.getString("query") || "");
+      else if (interaction.commandName === "get") await handleGet(msg, interaction.options.getString("id") || "");
+      else if (interaction.commandName === "clean") await handleClean(msg, interaction.options.getString("url") || "", interaction.options.getAttachment("file"));
+      else if (interaction.commandName === "detect") await handleDetect(msg, interaction.options.getString("url") || "", interaction.options.getAttachment("file"));
+      else if (interaction.commandName === "upload") await handleUpload(msg, interaction.options.getString("url") || "", interaction.options.getAttachment("file"));
+      return;
     }
-
     if (interaction.isButton()) {
       const menu = paginationMenus.get(interaction.user.id);
       if (!menu || String(menu.authorId) !== String(interaction.user.id)) {
-        return interaction
-          .reply({
-            content: "❌ not yours, do `/find` so you can have yours.",
-            ephemeral: true
-          })
-          .catch(() => {});
+        return interaction.reply({ content: "❌ not yours, do `/find` so you can have yours.", ephemeral: true }).catch(() => {});
       }
-      if (interaction.customId !== "prev_page" && interaction.customId !== "next_page")
-        return;
+      if (interaction.customId !== "prev_page" && interaction.customId !== "next_page") return;
       if (interaction.customId === "next_page") {
-        if (menu.page >= menu.totalPages)
-          return interaction.deferUpdate().catch(() => {});
+        if (menu.page >= menu.totalPages) return interaction.deferUpdate().catch(() => {});
         menu.page++;
       } else {
         if (menu.page <= 1) return interaction.deferUpdate().catch(() => {});
@@ -1263,30 +1089,12 @@ client.on("interactionCreate", async (interaction) => {
       const perPage = 8;
       const start = (menu.page - 1) * perPage;
       const pageItems = menu.results.slice(start, start + perPage);
-      const listLines = pageItems.map(
-        (f) => `> \`${finderDisplayName(f.filename)}\` — ID: \`${f.id}\``
-      );
+      const listLines = pageItems.map((f) => `> \`${finderDisplayName(f.filename)}\` — ID: \`${f.id}\``);
       const row = new ActionRowBuilder().addComponents(
-        new ButtonBuilder()
-          .setCustomId("prev_page")
-          .setLabel("Back")
-          .setStyle(ButtonStyle.Secondary)
-          .setDisabled(menu.page <= 1),
-        new ButtonBuilder()
-          .setCustomId("next_page")
-          .setLabel("Next")
-          .setStyle(ButtonStyle.Success)
-          .setDisabled(menu.page >= menu.totalPages)
+        new ButtonBuilder().setCustomId("prev_page").setLabel("Back").setStyle(ButtonStyle.Secondary).setDisabled(menu.page <= 1),
+        new ButtonBuilder().setCustomId("next_page").setLabel("Next").setStyle(ButtonStyle.Success).setDisabled(menu.page >= menu.totalPages)
       );
-      await interaction
-        .update(
-          buildFinderV2Payload({
-            listLines,
-            pageLabel: `Pages ${menu.page}/${menu.totalPages}`,
-            actionRow: row
-          })
-        )
-        .catch(() => {});
+      await interaction.update(buildFinderV2Payload({ listLines, pageLabel: `Pages ${menu.page}/${menu.totalPages}`, actionRow: row })).catch(() => {});
     }
   } catch (e) {
     console.error("❌ interaction:", e.message || e);
@@ -1296,120 +1104,50 @@ client.on("interactionCreate", async (interaction) => {
 client.on("messageCreate", async (msg) => {
   try {
     if (!msg || msg.author?.bot) return;
-
-    // Live index into PUBLIC library
     if (msg.guild && msg.attachments?.size) {
       const n = indexMessageFiles(msg);
-      if (n > 0) {
-        console.log(
-          `📚 +${n} public file(s) from ${msg.guild.name} #${msg.channel?.name || "?"}`
-        );
-      }
+      if (n > 0) console.log(`📚 +${n} public file(s) from ${msg.guild.name} #${msg.channel?.name || "?"}`);
     }
-
     const txt = String(msg.content || "").trim();
     if (!txt.startsWith(".")) return;
 
     if (/^\.serverlist(?:\s|$)/i.test(txt)) {
-      if (!isBotOwner(msg.author.id)) {
-        return msg.reply({ content: "❌ owner only." }).catch(() => {});
-      }
+      if (!isBotOwner(msg.author.id)) return msg.reply({ content: "❌ owner only." }).catch(() => {});
       const lines = [];
       for (const g of client.guilds.cache.values()) {
         const cfg = loadGuildConfig(g.id);
-        lines.push(
-          `> **${g.name}** \`${g.id}\` — channel: ${
-            cfg.allowedChannelId ? `<#${cfg.allowedChannelId}>` : "not set"
-          }`
-        );
+        lines.push(`> **${g.name}** \`${g.id}\` — channel: ${cfg.allowedChannelId ? `<#${cfg.allowedChannelId}>` : "not set"}`);
       }
-      await msg.channel
-        .send({
-          flags: IS_COMPONENTS_V2,
-          components: [{
-            type: 17,
-            accent_color: ACCENT,
-            components: [{
-              type: 10,
-              content: (
-                "### Server List\n" +
-                (lines.length ? lines.join("\n") : "No guilds.") +
-                `\n\n-# Public files: **${library.files.length}**\n-# Total guilds: ${client.guilds.cache.size}`
-              ).slice(0, 3900)
-            }]
-          }]
-        })
-        .catch(() => {});
+      await msg.channel.send({ flags: IS_COMPONENTS_V2, components: [{ type: 17, accent_color: ACCENT, components: [{ type: 10, content: ("### Server List\n" + (lines.join("\n") || "No guilds.") + `\n\n-# Public files: **${library.files.length}**`).slice(0, 3900) }] }] }).catch(() => {});
       return;
     }
-
     if (/^\.leave(?:\s|$)/i.test(txt)) {
-      if (!isBotOwner(msg.author.id)) {
-        return msg.reply({ content: "❌ owner only." }).catch(() => {});
-      }
+      if (!isBotOwner(msg.author.id)) return msg.reply({ content: "❌ owner only." }).catch(() => {});
       const id = txt.replace(/^\.leave\s*/i, "").trim();
-      if (!id)
-        return msg.reply({ content: "❌ usage: `.leave <guild id>`" }).catch(() => {});
+      if (!id) return msg.reply({ content: "❌ usage: `.leave <guild id>`" }).catch(() => {});
       const g = client.guilds.cache.get(id);
       if (!g) return msg.reply({ content: "❌ guild not found." }).catch(() => {});
       const name = g.name;
       await g.leave();
-      await msg.channel
-        .send({
-          flags: IS_COMPONENTS_V2,
-          components: [{
-            type: 17,
-            accent_color: ACCENT,
-            components: [{
-              type: 10,
-              content: `### Left\nLeft **${name}** (\`${id}\`).`
-            }]
-          }]
-        })
-        .catch(() => {});
+      await msg.channel.send({ flags: IS_COMPONENTS_V2, components: [{ type: 17, accent_color: ACCENT, components: [{ type: 10, content: `### Left\nLeft **${name}** (\`${id}\`).` }] }] }).catch(() => {});
       return;
     }
-
-
+    if (/^\.upload(?:\s|$)/i.test(txt)) {
+      await handleUpload(msg, txt.replace(/^\.upload\s*/i, "").trim() || null, null);
+      return;
+    }
     if (/^\.releak(?:\s|$)/i.test(txt)) {
-      if (!msg.guild) {
-        return msg.reply({ content: "❌ guild only." }).catch(() => {});
-      }
+      if (!msg.guild) return msg.reply({ content: "❌ guild only." }).catch(() => {});
       if (!msg.reference?.messageId) {
-        return msg.channel.send({
-          flags: IS_COMPONENTS_V2,
-          components: [{
-            type: 17,
-            accent_color: ACCENT,
-            components: [{
-              type: 10,
-              content: "### Input Error\n**Tips:**\n- Reply to a message (or forward) that has a `.lua` / `.luau` / `.txt` file."
-            }]
-          }]
-        }).catch(() => {});
+        return msg.channel.send({ flags: IS_COMPONENTS_V2, components: [{ type: 17, accent_color: ACCENT, components: [{ type: 10, content: "### Input Error\n**Tips:**\n- Reply to a message (or forward) that has a `.lua` / `.luau` / `.txt` file." }] }] }).catch(() => {});
       }
-
-      let replied = null;
-      try {
-        replied = await msg.channel.messages.fetch(msg.reference.messageId);
-      } catch {}
+      const replied = await msg.channel.messages.fetch(msg.reference.messageId).catch(() => null);
       if (!replied) {
-        return msg.channel.send({
-          flags: IS_COMPONENTS_V2,
-          components: [{
-            type: 17,
-            accent_color: ACCENT,
-            components: [{ type: 10, content: "### Input Error\nCould not fetch the replied message." }]
-          }]
-        }).catch(() => {});
+        return msg.channel.send({ flags: IS_COMPONENTS_V2, components: [{ type: 17, accent_color: ACCENT, components: [{ type: 10, content: "### Input Error\nCould not fetch the replied message." }] }] }).catch(() => {});
       }
-
       const scriptExt = /\.(lua|luau|txt)$/i;
       const allAtt = [];
-      for (const item of attachmentsOf(replied)) {
-        allAtt.push(item.attachment);
-      }
-      // also raw attachments not filtered
+      for (const item of attachmentsOf(replied)) allAtt.push(item.attachment);
       for (const a of replied.attachments?.values?.() || []) {
         if (!allAtt.some(x => x.id === a.id)) allAtt.push(a);
       }
@@ -1418,24 +1156,11 @@ client.on("messageCreate", async (msg) => {
           if (!allAtt.some(x => (x.url || x.id) === (a.url || a.id))) allAtt.push(a);
         }
       }
-
       const scripts = allAtt.filter(a => scriptExt.test(String(a.name || a.filename || "")));
       const others = allAtt.filter(a => !scriptExt.test(String(a.name || a.filename || "")));
-
       if (!scripts.length) {
-        return msg.channel.send({
-          flags: IS_COMPONENTS_V2,
-          components: [{
-            type: 17,
-            accent_color: ACCENT,
-            components: [{
-              type: 10,
-              content: "### Input Error\n**Tips:**\n- Reply / forward a message that has a `.lua`, `.luau`, or `.txt` file."
-            }]
-          }]
-        }).catch(() => {});
+        return msg.channel.send({ flags: IS_COMPONENTS_V2, components: [{ type: 17, accent_color: ACCENT, components: [{ type: 10, content: "### Input Error\n**Tips:**\n- Reply / forward a message that has a `.lua`, `.luau`, or `.txt` file." }] }] }).catch(() => {});
       }
-
       try {
         const outFiles = [];
         for (const att of scripts) {
@@ -1447,20 +1172,11 @@ client.on("messageCreate", async (msg) => {
             } catch {}
           }
           if (!body) continue;
-          // Clean V1 only
           const cleaned = cleanLuaScript(body);
-          const name = String(att.name || att.filename || "script.lua");
-          outFiles.push(new AttachmentBuilder(Buffer.from(cleaned, "utf8"), { name }));
+          outFiles.push(new AttachmentBuilder(Buffer.from(cleaned, "utf8"), { name: String(att.name || att.filename || "script.lua") }));
         }
         if (!outFiles.length) {
-          return msg.channel.send({
-            flags: IS_COMPONENTS_V2,
-            components: [{
-              type: 17,
-              accent_color: ACCENT,
-              components: [{ type: 10, content: "### Input Error\nCould not read the script file(s)." }]
-            }]
-          }).catch(() => {});
+          return msg.channel.send({ flags: IS_COMPONENTS_V2, components: [{ type: 17, accent_color: ACCENT, components: [{ type: 10, content: "### Input Error\nCould not read the script file(s)." }] }] }).catch(() => {});
         }
         for (const att of others) {
           try {
@@ -1468,88 +1184,47 @@ client.on("messageCreate", async (msg) => {
             if (!u) continue;
             const res = await fetch(u, { headers: { "User-Agent": "Mozilla/5.0" }, redirect: "follow" });
             if (!res.ok) continue;
-            const buf = Buffer.from(await res.arrayBuffer());
-            const name = String(att.name || att.filename || "file");
-            outFiles.push(new AttachmentBuilder(buf, { name }));
+            outFiles.push(new AttachmentBuilder(Buffer.from(await res.arrayBuffer()), { name: String(att.name || att.filename || "file") }));
           } catch {}
         }
-
         const textContent = String(replied.content || "").trim();
-
-        try {
-          if (replied.deletable) await replied.delete();
-          else await replied.delete().catch(() => {});
-        } catch {}
-
+        try { await replied.delete().catch(() => {}); } catch {}
         const payload = { files: outFiles };
         if (textContent) payload.content = textContent.slice(0, 2000);
         await msg.channel.send(payload);
         try { await msg.delete(); } catch {}
       } catch (e) {
-        await msg.channel.send({
-          flags: IS_COMPONENTS_V2,
-          components: [{
-            type: 17,
-            accent_color: ACCENT,
-            components: [{
-              type: 10,
-              content: "### Input Error\nFailed: " + String(e.message || e).slice(0, 120)
-            }]
-          }]
-        }).catch(() => {});
+        await msg.channel.send({ flags: IS_COMPONENTS_V2, components: [{ type: 17, accent_color: ACCENT, components: [{ type: 10, content: "### Input Error\nFailed: " + String(e.message || e).slice(0, 120) }] }] }).catch(() => {});
       }
       return;
     }
-
-
-    // .scan — same style as main bot: current channel or mentioned channels
     if (/^\.scan(?:\s|$)/i.test(txt)) {
       if (!isBotOwner(msg.author.id) && !isGuildOwner(msg.member, msg.guild)) {
         return msg.reply({ content: "❌ server owner only." }).catch(() => {});
       }
-      if (!msg.guild) {
-        return msg.reply({ content: "❌ use this in a server." }).catch(() => {});
-      }
-      const chans = msg.mentions.channels.size
-        ? [...msg.mentions.channels.values()]
-        : [msg.channel];
-      let totalNew = 0,
-        totalSkipped = 0,
-        totalMsgs = 0;
+      if (!msg.guild) return msg.reply({ content: "❌ use this in a server." }).catch(() => {});
+      const chans = msg.mentions.channels.size ? [...msg.mentions.channels.values()] : [msg.channel];
+      let totalNew = 0, totalSkipped = 0, totalMsgs = 0;
       for (const ch of chans) {
         if (!ch?.isTextBased?.()) {
           await msg.channel.send(`❌ <#${ch.id}> not text`).catch(() => {});
           continue;
         }
         if (runningScans.has(ch.id)) {
-          await msg.channel
-            .send(`⚠️ <#${ch.id}> already scanning`)
-            .catch(() => {});
+          await msg.channel.send(`⚠️ <#${ch.id}> already scanning`).catch(() => {});
           continue;
         }
         try {
           await msg.channel.send(`⚡ Scanning <#${ch.id}>...`).catch(() => {});
           const r = await scanChannel(ch);
-          totalNew += r.found;
-          totalSkipped += r.skipped;
-          totalMsgs += r.messages;
-          await msg.channel
-            .send(
-              `✅ <#${ch.name}> — 💬 ${r.messages} msgs | 📄 ${r.found} new | 🚫 ${r.skipped} skipped | 📁 Total File: ${r.total}`
-            )
-            .catch(() => {});
+          totalNew += r.found; totalSkipped += r.skipped; totalMsgs += r.messages;
+          await msg.channel.send(`✅ <#${ch.name}> — 💬 ${r.messages} msgs | 📄 ${r.found} new | 🚫 ${r.skipped} skipped | 📁 Total File: ${r.total}`).catch(() => {});
         } catch (e) {
-          await msg.channel
-            .send(`❌ <#${ch.id}> failed: ${String(e.message || e).slice(0, 80)}`)
-            .catch(() => {});
+          await msg.channel.send(`❌ <#${ch.id}> failed: ${String(e.message || e).slice(0, 80)}`).catch(() => {});
         }
       }
       if (chans.length > 1) {
-        await msg.channel
-          .send(
-            `📊 **Scan Complete:** ${chans.length} channels | 💬 ${totalMsgs} msgs | 📄 ${totalNew} new | 🚫 ${totalSkipped} skipped | 📁 Library Total: ${library.files.length}`
-          )
-          .catch(() => {});
+        await msg.channel.send(`📊 **Scan Complete:** ${chans.length} channels | 💬 ${totalMsgs} msgs | 📄 ${totalNew} new | 🚫 ${totalSkipped} skipped | 📁 Library Total: ${library.files.length}`).catch(() => {});
       }
       return;
     }
@@ -1560,13 +1235,7 @@ client.on("messageCreate", async (msg) => {
 
 const app = express();
 app.get("/", (_, res) => res.status(200).send("✅ FINDER BOT ONLINE"));
-app.get("/health", (_, res) =>
-  res.status(200).json({
-    bot: client.user?.tag || null,
-    guilds: client.guilds.cache.size,
-    publicFiles: library.files.length
-  })
-);
+app.get("/health", (_, res) => res.status(200).json({ bot: client.user?.tag || null, guilds: client.guilds.cache.size, publicFiles: library.files.length }));
 app.listen(PORT, "0.0.0.0", () => console.log("🌐 Port", PORT));
 
 client.login(TOKEN).catch((e) => {
