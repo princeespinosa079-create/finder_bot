@@ -13,21 +13,17 @@ const {
 } = require("discord.js");
 const fs = require("fs");
 const path = require("path");
-const crypto = require("crypto");
 const express = require("express");
 
 const TOKEN = process.env.DISCORD_TOKEN;
 const CLIENT_ID = process.env.CLIENT_ID;
 const OWNER_ID = process.env.OWNER_ID || "1302080645987569694";
-// Main server library — every scan from any server writes HERE only
-const GLOBAL_GUILD_ID = process.env.GLOBAL_GUILD_ID || "1574395604157595659";
 const PORT = Number(process.env.PORT) || 10000;
 const IS_COMPONENTS_V2 =
   MessageFlags && MessageFlags.IsComponentsV2 != null
     ? MessageFlags.IsComponentsV2
     : 32768;
 const ACCENT = 0x2b2d31;
-const ALLOWED_EXTS = new Set(["txt", "lua", "luau", "zip"]);
 
 if (!TOKEN || !CLIENT_ID) {
   console.error("❌ Missing DISCORD_TOKEN or CLIENT_ID.");
@@ -35,8 +31,10 @@ if (!TOKEN || !CLIENT_ID) {
 }
 
 const DATA_DIR = fs.existsSync("/data") ? "/data" : __dirname;
-const GUILDS_DIR = path.join(DATA_DIR, "guilds");
-if (!fs.existsSync(GUILDS_DIR)) fs.mkdirSync(GUILDS_DIR, { recursive: true });
+const LIBRARY_FILE = path.join(DATA_DIR, "file-library.json");
+const CONFIG_FILE = path.join(DATA_DIR, "config.json");
+const GUILD_CONFIG_DIR = path.join(DATA_DIR, "guild-configs");
+if (!fs.existsSync(GUILD_CONFIG_DIR)) fs.mkdirSync(GUILD_CONFIG_DIR, { recursive: true });
 
 function readJSON(file, fallback) {
   try {
@@ -55,32 +53,23 @@ function writeJSON(file, data) {
   fs.renameSync(tmp, file);
 }
 
-function guildDir(guildId) {
-  const d = path.join(GUILDS_DIR, String(guildId));
-  if (!fs.existsSync(d)) fs.mkdirSync(d, { recursive: true });
-  return d;
+// One PUBLIC library — everyone uses the same files
+let library = readJSON(LIBRARY_FILE, { files: [] });
+if (!Array.isArray(library.files)) library.files = [];
+function saveLibrary() {
+  writeJSON(LIBRARY_FILE, library);
 }
+
 function loadGuildConfig(guildId) {
-  return readJSON(path.join(guildDir(guildId), "config.json"), {
+  return readJSON(path.join(GUILD_CONFIG_DIR, String(guildId) + ".json"), {
     allowedChannelId: null
   });
 }
 function saveGuildConfig(guildId, cfg) {
-  writeJSON(path.join(guildDir(guildId), "config.json"), cfg);
+  writeJSON(path.join(GUILD_CONFIG_DIR, String(guildId) + ".json"), cfg);
 }
 
-// Single global library (main server id) — all files from every server land here
-function globalLibPath() {
-  return path.join(guildDir(GLOBAL_GUILD_ID), "file-library.json");
-}
-function loadGlobalLibrary() {
-  const lib = readJSON(globalLibPath(), { files: [] });
-  if (!Array.isArray(lib.files)) lib.files = [];
-  return lib;
-}
-function saveGlobalLibrary(lib) {
-  writeJSON(globalLibPath(), lib);
-}
+const runningScans = new Set();
 
 function isBotOwner(userId) {
   return String(userId) === String(OWNER_ID);
@@ -92,128 +81,341 @@ function isGuildOwner(member, guild) {
     String(guild.ownerId) === String(member.id || member.user?.id)
   );
 }
-function isAllowedExt(name) {
-  const n = String(name || "");
-  const i = n.lastIndexOf(".");
-  if (i < 0) return false;
-  return ALLOWED_EXTS.has(n.slice(i + 1).toLowerCase());
+
+function normalize(name) {
+  return String(name || "")
+    .toLowerCase()
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/\.[^/.]+$/, "")
+    .replace(/[_\-.()[\]{}]+/g, " ")
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
 }
-function makeId(existingIds) {
-  let id;
-  do {
-    id = crypto.randomBytes(2).toString("hex");
-  } while (existingIds && existingIds.has(id));
-  return id;
+function normalizeBase(name) {
+  let n = normalize(name);
+  n = n.replace(/\s*\d+$/, "").trim();
+  n = n.replace(/\s*(copy|ver|version|v)\s*\d*$/i, "").trim();
+  n = n.replace(/\s+/g, " ").trim();
+  return n;
+}
+function ext(name) {
+  const match = String(name || "").match(/\.([a-z0-9]+)$/i);
+  return match ? match[1].toLowerCase() : "";
+}
+function isImage(name, contentType) {
+  return (
+    String(contentType || "").toLowerCase().startsWith("image/") ||
+    /\.(png|jpe?g|gif|webp|bmp|svg|tiff?|ico|avif|heic|heif)$/i.test(
+      String(name || "")
+    )
+  );
+}
+function isAllowedFileType(name, contentType) {
+  const e = ext(name);
+  const ct = String(contentType || "").toLowerCase();
+  if (isImage(name, contentType)) return false;
+  return (
+    e === "txt" ||
+    e === "lua" ||
+    e === "luau" ||
+    e === "zip" ||
+    ct.includes("zip") ||
+    ct.includes("lua") ||
+    ct.includes("text/plain")
+  );
 }
 function finderDisplayName(filename) {
   return String(filename || "file").replace(/\.(txt|lua|luau|zip)$/i, "");
 }
-function normalize(s) {
-  return String(s || "")
-    .toLowerCase()
-    .replace(/[_\-.]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
+function idForFile() {
+  const chars = "abcdefghijklmnopqrstuvwxyz0123456789";
+  let id;
+  do {
+    id = "";
+    for (let i = 0; i < 4; i++) {
+      id += chars.charAt(Math.floor(Math.random() * chars.length));
+    }
+  } while (library.files.some((file) => file.id === id));
+  return id;
+}
+
+async function fetchMessages(channel, before) {
+  const options = { limit: 100 };
+  if (before) options.before = before;
+  return await channel.messages.fetch(options);
+}
+
+function attachmentsOf(message) {
+  const result = [];
+  const pushAtt = (a, forwarded) => {
+    if (!a) return;
+    const name = a.name || a.filename;
+    const ct = a.contentType || a.content_type;
+    if (!isAllowedFileType(name, ct)) return;
+    if (!a.name && name) try { a.name = name; } catch {}
+    if (!a.url && (a.proxyURL || a.proxy_url)) {
+      try { a.url = a.proxyURL || a.proxy_url; } catch {}
+    }
+    result.push({ attachment: a, forwarded: !!forwarded });
+  };
+  for (const a of message.attachments?.values?.() || []) pushAtt(a, false);
+  try {
+    const walk = (comps, attSrc, forwarded) => {
+      if (!Array.isArray(comps)) return;
+      for (const c of comps) {
+        if (!c) continue;
+        if (c.type === 13 && c.file) {
+          const name = String(
+            c.file.name ||
+              c.file.filename ||
+              String(c.file.url || "").replace(/^attachment:\/\//, "") ||
+              "file"
+          );
+          const match = [...(attSrc?.values?.() || [])].find(
+            (x) => (x.name || x.filename) === name
+          );
+          if (match) pushAtt(match, forwarded);
+          else if (c.file.url && String(c.file.url).startsWith("http")) {
+            pushAtt(
+              {
+                name,
+                filename: name,
+                url: c.file.url,
+                proxyURL: c.file.url,
+                size: c.file.size || 0,
+                contentType: c.file.content_type || null
+              },
+              forwarded
+            );
+          }
+        }
+        if (Array.isArray(c.components)) walk(c.components, attSrc, forwarded);
+      }
+    };
+    walk(message.components, message.attachments, false);
+  } catch {}
+  for (const s of message.messageSnapshots?.values?.() || []) {
+    for (const a of s.attachments?.values?.() || []) pushAtt(a, true);
+    try {
+      const walk = (comps) => {
+        if (!Array.isArray(comps)) return;
+        for (const c of comps) {
+          if (!c) continue;
+          if (c.type === 13 && c.file) {
+            const name = String(
+              c.file.name ||
+                c.file.filename ||
+                String(c.file.url || "").replace(/^attachment:\/\//, "") ||
+                "file"
+            );
+            const match = [...(s.attachments?.values?.() || [])].find(
+              (x) => (x.name || x.filename) === name
+            );
+            if (match) pushAtt(match, true);
+            else if (c.file.url && String(c.file.url).startsWith("http")) {
+              pushAtt(
+                {
+                  name,
+                  filename: name,
+                  url: c.file.url,
+                  proxyURL: c.file.url,
+                  size: c.file.size || 0,
+                  contentType: c.file.content_type || null
+                },
+                true
+              );
+            }
+          }
+          if (Array.isArray(c.components)) walk(c.components);
+        }
+      };
+      walk(s.components);
+    } catch {}
+  }
+  return result;
+}
+
+/** Same logic as main bot scanChannel */
+async function scanChannel(channel) {
+  if (!channel?.isTextBased?.() || !channel.messages) {
+    throw new Error("Not a readable text channel.");
+  }
+  if (runningScans.has(channel.id)) throw new Error("Already scanning.");
+  runningScans.add(channel.id);
+  try {
+    const existingBases = new Set(
+      library.files.map((f) => normalizeBase(f.filename))
+    );
+    const existingFullNames = new Set(
+      library.files.map((f) => normalize(f.filename))
+    );
+    const found = [];
+    let before = null,
+      messages = 0,
+      skippedDup = 0,
+      replacedDup = 0;
+    while (true) {
+      const batch = await fetchMessages(channel, before);
+      if (!batch.size) break;
+      for (const msg of batch.values()) {
+        messages++;
+        for (const item of attachmentsOf(msg)) {
+          const a = item.attachment;
+          const filename = a.name || "unknown_file";
+          const baseName = normalizeBase(filename);
+          const fullName = normalize(filename);
+          const fileSize = Number(a.size || 0);
+          const url = a.url || a.proxyURL || a.proxy_url;
+          if (!baseName || !url) continue;
+          if (fileSize === 36) continue;
+          const isDupBase = existingBases.has(baseName);
+          const isDupFull = existingFullNames.has(fullName);
+          if (isDupBase || isDupFull) {
+            const dead = library.files.filter(
+              (f) =>
+                (normalizeBase(f.filename) === baseName ||
+                  normalize(f.filename) === fullName) &&
+                Number(f.size || 0) === 36
+            );
+            if (dead.length) {
+              library.files = library.files.filter((f) => !dead.includes(f));
+              replacedDup++;
+            } else {
+              skippedDup++;
+              continue;
+            }
+          }
+          existingBases.add(baseName);
+          existingFullNames.add(fullName);
+          found.push({
+            id: idForFile(),
+            filename,
+            url,
+            size: fileSize,
+            contentType: a.contentType || null,
+            channelId: msg.channelId,
+            messageId: msg.id,
+            attachmentId: String(a.id),
+            forwarded: item.forwarded,
+            createdTimestamp: msg.createdTimestamp || Date.now(),
+            scannedAt: Date.now()
+          });
+        }
+      }
+      const oldest = batch.last();
+      if (!oldest || batch.size < 100) break;
+      before = oldest.id;
+    }
+    library.files.push(...found);
+    library.files.sort(
+      (a, b) =>
+        Number(a.createdTimestamp || 0) - Number(b.createdTimestamp || 0)
+    );
+    saveLibrary();
+    return {
+      messages,
+      found: found.length,
+      replaced: replacedDup,
+      skipped: skippedDup,
+      total: library.files.length
+    };
+  } finally {
+    runningScans.delete(channel.id);
+  }
+}
+
+function indexMessageFiles(msg) {
+  if (!msg) return 0;
+  const existingBases = new Set(
+    library.files.map((f) => normalizeBase(f.filename))
+  );
+  const existingFullNames = new Set(
+    library.files.map((f) => normalize(f.filename))
+  );
+  const found = [];
+  for (const item of attachmentsOf(msg)) {
+    const a = item.attachment;
+    const filename = a.name || "unknown_file";
+    const baseName = normalizeBase(filename);
+    const fullName = normalize(filename);
+    const fileSize = Number(a.size || 0);
+    const url = a.url || a.proxyURL || a.proxy_url;
+    if (!baseName || !url) continue;
+    if (fileSize === 36) continue;
+    if (existingBases.has(baseName) || existingFullNames.has(fullName)) {
+      const before = library.files.length;
+      library.files = library.files.filter((f) => {
+        const same =
+          normalizeBase(f.filename) === baseName ||
+          normalize(f.filename) === fullName;
+        if (same && Number(f.size || 0) === 36) return false;
+        return true;
+      });
+      if (library.files.length === before) continue;
+    }
+    existingBases.add(baseName);
+    existingFullNames.add(fullName);
+    found.push({
+      id: idForFile(),
+      filename,
+      url,
+      size: fileSize,
+      contentType: a.contentType || null,
+      channelId: msg.channelId,
+      messageId: msg.id,
+      attachmentId: String(a.id),
+      forwarded: item.forwarded,
+      createdTimestamp: msg.createdTimestamp || Date.now(),
+      scannedAt: Date.now()
+    });
+  }
+  if (!found.length) return 0;
+  library.files.push(...found);
+  library.files.sort(
+    (a, b) =>
+      Number(a.createdTimestamp || 0) - Number(b.createdTimestamp || 0)
+  );
+  saveLibrary();
+  return found.length;
 }
 
 function findFiles(query) {
-  const q = normalize(query);
-  if (!q) return [];
-  const tokens = q.split(" ").filter(Boolean);
-  const files = loadGlobalLibrary().files || [];
-  return files.filter((f) => {
-    if (!isAllowedExt(f.filename || f.name)) return false;
-    if (Number(f.size || 0) === 36) return false;
-    const name = normalize(f.filename || f.name || "");
-    if (!name) return false;
-    if (tokens.length) {
-      return tokens.every(
-        (tok) =>
-          (" " + name + " ").includes(" " + tok + " ") || name.includes(tok)
-      );
-    }
-    return name.includes(q);
-  });
-}
-
-function getFileById(id) {
-  const want = String(id || "").trim();
-  if (!want) return null;
-  const f =
-    (loadGlobalLibrary().files || []).find((x) => String(x.id) === want) ||
-    null;
-  if (!f) return null;
-  if (Number(f.size || 0) === 36) return null;
-  if (!isAllowedExt(f.filename || f.name)) return null;
-  return f;
-}
-
-/** Always writes into the MAIN (global) library — never into other servers' libs */
-function indexMessageFiles(msg, sourceGuildId) {
-  const atts = collectAttachments(msg);
-  if (!atts.length) return 0;
-
-  const lib = loadGlobalLibrary();
-  const existingIds = new Set(lib.files.map((f) => f.id));
-  let n = 0;
-
-  for (const a of atts) {
-    const name = a.name || a.filename || "";
-    if (!isAllowedExt(name)) continue;
-    const url = a.url || a.proxyURL || a.proxy_url;
-    if (!url) continue;
-    const size = Number(a.size || 0);
-    if (size === 36) continue;
-
-    const exists = lib.files.some(
-      (f) =>
-        f.url === url ||
-        (String(f.messageId) === String(msg.id) && f.filename === name) ||
-        (f.filename === name &&
-          f.size === size &&
-          String(f.channelId) === String(msg.channelId || msg.channel?.id))
-    );
-    if (exists) continue;
-
-    const id = makeId(existingIds);
-    existingIds.add(id);
-    lib.files.push({
-      id,
-      filename: name,
-      url,
-      proxyURL: a.proxyURL || a.proxy_url || url,
-      size,
-      channelId: String(msg.channelId || msg.channel?.id || ""),
-      messageId: String(msg.id || ""),
-      attachmentId: a.id ? String(a.id) : null,
-      sourceGuildId: String(sourceGuildId || msg.guildId || msg.guild?.id || ""),
-      guildId: String(GLOBAL_GUILD_ID),
-      addedAt: Date.now()
+  query = normalize(query);
+  if (!query) return [];
+  const tokens = query.split(" ").filter(Boolean);
+  return library.files
+    .filter((file) => {
+      if (Number(file.size || 0) === 36) return false;
+      if (!file.url && !file.channelId) return false;
+      if (!isAllowedFileType(file.filename, file.contentType)) return false;
+      const name = normalize(file.filename);
+      const hasTok = (tok) => {
+        const padded = " " + name + " ";
+        return padded.includes(" " + tok + " ") || name.includes(tok);
+      };
+      if (tokens.length) return tokens.every(hasTok);
+      return hasTok(query);
+    })
+    .sort((a, b) => {
+      const na = normalize(a.filename);
+      const nb = normalize(b.filename);
+      let sa = 0,
+        sb = 0;
+      if (na === query) sa += 5000;
+      if (nb === query) sb += 5000;
+      if (na.startsWith(query)) sa += 2000;
+      if (nb.startsWith(query)) sb += 2000;
+      return sb - sa;
     });
-    n++;
-  }
-  if (n) saveGlobalLibrary(lib);
-  return n;
 }
 
-function collectAttachments(msg) {
-  if (!msg) return [];
-  try {
-    if (msg.attachments && typeof msg.attachments.values === "function") {
-      return [...msg.attachments.values()];
-    }
-  } catch {}
-  try {
-    if (Array.isArray(msg.attachments)) return msg.attachments;
-  } catch {}
-  try {
-    if (msg.attachments?.size) {
-      const out = [];
-      msg.attachments.forEach((a) => out.push(a));
-      return out;
-    }
-  } catch {}
-  return [];
+function getFile(id) {
+  const f =
+    library.files.find((file) => file.id === String(id || "").trim()) || null;
+  if (f && Number(f.size || 0) === 36) return null;
+  return f;
 }
 
 async function getFreshUrl(file) {
@@ -222,7 +424,9 @@ async function getFreshUrl(file) {
     if (file.channelId && file.messageId) {
       const ch = await client.channels.fetch(file.channelId).catch(() => null);
       if (ch?.messages) {
-        const orig = await ch.messages.fetch(file.messageId).catch(() => null);
+        const orig = await ch.messages
+          .fetch(file.messageId)
+          .catch(() => null);
         if (orig) {
           let fresh = null;
           if (file.attachmentId && orig.attachments?.get) {
@@ -241,13 +445,7 @@ async function getFreshUrl(file) {
             if (sz === 36) return null;
             file.url = fresh.url;
             file.size = sz || file.size;
-            const lib = loadGlobalLibrary();
-            const hit = lib.files.find((x) => x.id === file.id);
-            if (hit) {
-              hit.url = file.url;
-              hit.size = file.size;
-              saveGlobalLibrary(lib);
-            }
+            saveLibrary();
             return fresh.url;
           }
         }
@@ -283,7 +481,6 @@ function buildFinderV2Payload({ listLines, pageLabel, actionRow }) {
   };
 }
 
-/** One message only — edit deferred/loading reply, never delete it */
 async function replyV2(message, payload) {
   const base = {
     ...payload,
@@ -292,29 +489,21 @@ async function replyV2(message, payload) {
   try {
     if (message?._interaction) {
       const inter = message._interaction;
-      if (inter.deferred || inter.replied) {
-        return await inter.editReply(base);
-      }
+      if (inter.deferred || inter.replied) return await inter.editReply(base);
       return await inter.reply({ ...base, ephemeral: false });
     }
-    // prefix: reply without wiping user command
-    if (message?.channel?.send) {
-      return await message.channel.send({
-        ...base,
-        reply: message.id
-          ? { messageReference: message.id, failIfNotExists: false }
-          : undefined
-      });
-    }
-  } catch (e1) {
+    return await message.channel.send({
+      ...base,
+      reply: message.id
+        ? { messageReference: message.id, failIfNotExists: false }
+        : undefined
+    });
+  } catch {
     try {
-      if (message?._interaction) {
-        return await message._interaction.editReply(base);
-      }
+      if (message?._interaction) return await message._interaction.editReply(base);
       return await message.channel.send(base);
-    } catch (e2) {
-      console.warn("⚠️ replyV2:", e2.message?.slice?.(0, 120));
-      throw e2;
+    } catch (e) {
+      throw e;
     }
   }
 }
@@ -514,7 +703,7 @@ async function handleGet(msg, idRaw) {
     }).catch(() => {});
     return;
   }
-  const file = getFileById(ids[0]);
+  const file = getFile(ids[0]);
   if (!file) {
     await replyV2(msg, {
       flags: IS_COMPONENTS_V2,
@@ -546,7 +735,6 @@ async function handleGet(msg, idRaw) {
     }).catch(() => {});
     return;
   }
-  // File only — no "Here you go!", edit same slash reply
   try {
     if (msg._interaction) {
       await msg._interaction.editReply({
@@ -577,58 +765,11 @@ async function handleGet(msg, idRaw) {
   }
 }
 
-/** Scan every text channel in a guild; files always go to GLOBAL library */
-async function scanGuildChannels(guild, onProgress) {
-  let scanned = 0;
-  let added = 0;
-  let skipped = 0;
-  let channelsDone = 0;
-  const channels = guild.channels.cache.filter(
-    (c) =>
-      c.type === ChannelType.GuildText ||
-      c.type === ChannelType.GuildAnnouncement
-  );
-
-  for (const ch of channels.values()) {
-    channelsDone++;
-    if (typeof onProgress === "function") {
-      try {
-        await onProgress({ channelsDone, totalChannels: channels.size, scanned, added, skipped, channelName: ch.name });
-      } catch {}
-    }
-    let lastId = undefined;
-    try {
-      for (let page = 0; page < 30; page++) {
-        const batch = await ch.messages.fetch({
-          limit: 100,
-          ...(lastId ? { before: lastId } : {})
-        });
-        if (!batch.size) break;
-        for (const m of batch.values()) {
-          scanned++;
-          const atts = collectAttachments(m);
-          if (!atts.length) continue;
-          for (const a of atts) {
-            if (!isAllowedExt(a.name || a.filename || "")) skipped++;
-          }
-          added += indexMessageFiles(m, guild.id);
-          lastId = m.id;
-        }
-        if (batch.size < 100) break;
-      }
-    } catch (e) {
-      console.warn(`⚠️ scan #${ch.name}:`, e.message?.slice?.(0, 80) || e);
-    }
-  }
-  return { scanned, added, skipped, channelsDone, totalChannels: channels.size };
-}
-
 client.once("clientReady", async () => {
   console.log("==========================================");
   console.log("✅ FINDER BOT ONLINE:", client.user.tag);
   console.log("🏠 Guilds:", client.guilds.cache.size);
-  console.log("🌍 Global library guild:", GLOBAL_GUILD_ID);
-  console.log("📚 Global files:", loadGlobalLibrary().files.length);
+  console.log("📚 Public files:", library.files.length);
   console.log("👑 Owner:", OWNER_ID);
   console.log("==========================================");
   try {
@@ -671,7 +812,6 @@ client.on("interactionCreate", async (interaction) => {
         const cfg = loadGuildConfig(interaction.guildId);
         cfg.allowedChannelId = ch.id;
         saveGuildConfig(interaction.guildId, cfg);
-        const globalCount = loadGlobalLibrary().files.length;
         return interaction.reply({
           flags: IS_COMPONENTS_V2,
           components: [{
@@ -682,28 +822,25 @@ client.on("interactionCreate", async (interaction) => {
               content:
                 "### Setup complete\nMembers can use `/find` & `/get` only in <#" +
                 ch.id +
-                ">.\nGlobal library files: **" +
-                globalCount +
-                "**\n-# Scanned files from any server go to the main library."
+                ">.\nPublic library files: **" +
+                library.files.length +
+                "**\n-# Same public files for everyone."
             }]
           }]
         });
       }
 
       if (interaction.commandName === "find") {
-        // One message: defer → edit (never delete)
         await interaction.deferReply({ ephemeral: false }).catch(() => {});
         const query = interaction.options.getString("query") || "";
-        const msg = proxyMsg(interaction, "/find " + query);
-        await handleFind(msg, query);
+        await handleFind(proxyMsg(interaction, "/find " + query), query);
         return;
       }
 
       if (interaction.commandName === "get") {
         await interaction.deferReply({ ephemeral: false }).catch(() => {});
         const id = interaction.options.getString("id") || "";
-        const msg = proxyMsg(interaction, "/get " + id);
-        await handleGet(msg, id);
+        await handleGet(proxyMsg(interaction, "/get " + id), id);
         return;
       }
     }
@@ -720,7 +857,6 @@ client.on("interactionCreate", async (interaction) => {
       }
       if (interaction.customId !== "prev_page" && interaction.customId !== "next_page")
         return;
-
       if (interaction.customId === "next_page") {
         if (menu.page >= menu.totalPages)
           return interaction.deferUpdate().catch(() => {});
@@ -747,13 +883,15 @@ client.on("interactionCreate", async (interaction) => {
           .setStyle(ButtonStyle.Success)
           .setDisabled(menu.page >= menu.totalPages)
       );
-      const v2 = buildFinderV2Payload({
-        listLines,
-        pageLabel: `Pages ${menu.page}/${menu.totalPages}`,
-        actionRow: row
-      });
-      // update = edit same message (does not remove)
-      await interaction.update(v2).catch(() => {});
+      await interaction
+        .update(
+          buildFinderV2Payload({
+            listLines,
+            pageLabel: `Pages ${menu.page}/${menu.totalPages}`,
+            actionRow: row
+          })
+        )
+        .catch(() => {});
     }
   } catch (e) {
     console.error("❌ interaction:", e.message || e);
@@ -764,12 +902,12 @@ client.on("messageCreate", async (msg) => {
   try {
     if (!msg || msg.author?.bot) return;
 
-    // Live index: any allowed file posted anywhere bot can see → GLOBAL library
-    if (msg.guild && collectAttachments(msg).length) {
-      const n = indexMessageFiles(msg, msg.guild.id);
+    // Live index into PUBLIC library
+    if (msg.guild && msg.attachments?.size) {
+      const n = indexMessageFiles(msg);
       if (n > 0) {
         console.log(
-          `📚 +${n} → global lib from ${msg.guild.name} #${msg.channel?.name || "?"}`
+          `📚 +${n} public file(s) from ${msg.guild.name} #${msg.channel?.name || "?"}`
         );
       }
     }
@@ -781,14 +919,11 @@ client.on("messageCreate", async (msg) => {
       if (!isBotOwner(msg.author.id)) {
         return msg.reply({ content: "❌ owner only." }).catch(() => {});
       }
-      const globalCount = loadGlobalLibrary().files.length;
       const lines = [];
       for (const g of client.guilds.cache.values()) {
         const cfg = loadGuildConfig(g.id);
-        const tag =
-          String(g.id) === String(GLOBAL_GUILD_ID) ? " 🌍 MAIN/GLOBAL" : "";
         lines.push(
-          `> **${g.name}** \`${g.id}\`${tag} — channel: ${
+          `> **${g.name}** \`${g.id}\` — channel: ${
             cfg.allowedChannelId ? `<#${cfg.allowedChannelId}>` : "not set"
           }`
         );
@@ -804,7 +939,7 @@ client.on("messageCreate", async (msg) => {
               content: (
                 "### Server List\n" +
                 (lines.length ? lines.join("\n") : "No guilds.") +
-                `\n\n-# Global library files: **${globalCount}**\n-# Total guilds: ${client.guilds.cache.size}`
+                `\n\n-# Public files: **${library.files.length}**\n-# Total guilds: ${client.guilds.cache.size}`
               ).slice(0, 3900)
             }]
           }]
@@ -840,67 +975,55 @@ client.on("messageCreate", async (msg) => {
       return;
     }
 
-    // .scan — whole SERVER (all text channels), files → GLOBAL library only
+    // .scan — same style as main bot: current channel or mentioned channels
     if (/^\.scan(?:\s|$)/i.test(txt)) {
-      if (!msg.guild)
-        return msg.reply({ content: "❌ guild only." }).catch(() => {});
       if (!isBotOwner(msg.author.id) && !isGuildOwner(msg.member, msg.guild)) {
         return msg.reply({ content: "❌ server owner only." }).catch(() => {});
       }
-
-      // status message — edit in place, do not delete
-      let statusMsg = await msg.channel
-        .send({
-          flags: IS_COMPONENTS_V2,
-          components: [{
-            type: 17,
-            accent_color: ACCENT,
-            components: [{
-              type: 10,
-              content:
-                "### Scanning server...\n⏳ All channels · only `.txt` `.lua` `.luau` `.zip`\nFiles save to **main global** library."
-            }]
-          }]
-        })
-        .catch(() => null);
-
-      let lastEdit = 0;
-      const result = await scanGuildChannels(msg.guild, async (p) => {
-        const now = Date.now();
-        if (now - lastEdit < 2500) return;
-        lastEdit = now;
-        if (!statusMsg?.edit) return;
-        await statusMsg
-          .edit({
-            flags: IS_COMPONENTS_V2,
-            components: [{
-              type: 17,
-              accent_color: ACCENT,
-              components: [{
-                type: 10,
-                content:
-                  `### Scanning server...\nChannel **${p.channelsDone}/${p.totalChannels}** \`#${p.channelName}\`\nMessages: **${p.scanned}** · Added: **${p.added}**`
-              }]
-            }]
-          })
+      if (!msg.guild) {
+        return msg.reply({ content: "❌ use this in a server." }).catch(() => {});
+      }
+      const chans = msg.mentions.channels.size
+        ? [...msg.mentions.channels.values()]
+        : [msg.channel];
+      let totalNew = 0,
+        totalSkipped = 0,
+        totalMsgs = 0;
+      for (const ch of chans) {
+        if (!ch?.isTextBased?.()) {
+          await msg.channel.send(`❌ <#${ch.id}> not text`).catch(() => {});
+          continue;
+        }
+        if (runningScans.has(ch.id)) {
+          await msg.channel
+            .send(`⚠️ <#${ch.id}> already scanning`)
+            .catch(() => {});
+          continue;
+        }
+        try {
+          await msg.channel.send(`⚡ Scanning <#${ch.id}>...`).catch(() => {});
+          const r = await scanChannel(ch);
+          totalNew += r.found;
+          totalSkipped += r.skipped;
+          totalMsgs += r.messages;
+          await msg.channel
+            .send(
+              `✅ <#${ch.name}> — 💬 ${r.messages} msgs | 📄 ${r.found} new | 🚫 ${r.skipped} skipped | 📁 Total File: ${r.total}`
+            )
+            .catch(() => {});
+        } catch (e) {
+          await msg.channel
+            .send(`❌ <#${ch.id}> failed: ${String(e.message || e).slice(0, 80)}`)
+            .catch(() => {});
+        }
+      }
+      if (chans.length > 1) {
+        await msg.channel
+          .send(
+            `📊 **Scan Complete:** ${chans.length} channels | 💬 ${totalMsgs} msgs | 📄 ${totalNew} new | 🚫 ${totalSkipped} skipped | 📁 Library Total: ${library.files.length}`
+          )
           .catch(() => {});
-      });
-
-      const libCount = loadGlobalLibrary().files.length;
-      const donePayload = {
-        flags: IS_COMPONENTS_V2,
-        components: [{
-          type: 17,
-          accent_color: ACCENT,
-          components: [{
-            type: 10,
-            content:
-              `### Scan complete\nChannels: **${result.channelsDone}/${result.totalChannels}**\nMessages checked: **${result.scanned}**\nNew files added: **${result.added}**\nSkipped (wrong ext): **${result.skipped}**\nGlobal library size: **${libCount}**\n-# All files stored on main server library only.`
-          }]
-        }]
-      };
-      if (statusMsg?.edit) await statusMsg.edit(donePayload).catch(() => msg.channel.send(donePayload));
-      else await msg.channel.send(donePayload).catch(() => {});
+      }
       return;
     }
   } catch (e) {
@@ -914,8 +1037,7 @@ app.get("/health", (_, res) =>
   res.status(200).json({
     bot: client.user?.tag || null,
     guilds: client.guilds.cache.size,
-    globalGuild: GLOBAL_GUILD_ID,
-    globalFiles: loadGlobalLibrary().files.length
+    publicFiles: library.files.length
   })
 );
 app.listen(PORT, "0.0.0.0", () => console.log("🌐 Port", PORT));
