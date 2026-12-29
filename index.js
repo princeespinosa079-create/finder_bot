@@ -9,8 +9,7 @@ const {
   ButtonBuilder,
   ButtonStyle,
   ChannelType,
-  MessageFlags,
-  AttachmentBuilder
+  MessageFlags
 } = require("discord.js");
 const fs = require("fs");
 const path = require("path");
@@ -20,7 +19,7 @@ const express = require("express");
 const TOKEN = process.env.DISCORD_TOKEN;
 const CLIENT_ID = process.env.CLIENT_ID;
 const OWNER_ID = process.env.OWNER_ID || "1302080645987569694";
-// Main server = global library (shared with every guild)
+// Main server library — every scan from any server writes HERE only
 const GLOBAL_GUILD_ID = process.env.GLOBAL_GUILD_ID || "1574395604157595659";
 const PORT = Number(process.env.PORT) || 10000;
 const IS_COMPONENTS_V2 =
@@ -49,6 +48,8 @@ function readJSON(file, fallback) {
   }
 }
 function writeJSON(file, data) {
+  const dir = path.dirname(file);
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
   const tmp = file + ".tmp";
   fs.writeFileSync(tmp, JSON.stringify(data, null, 2), "utf8");
   fs.renameSync(tmp, file);
@@ -67,22 +68,29 @@ function loadGuildConfig(guildId) {
 function saveGuildConfig(guildId, cfg) {
   writeJSON(path.join(guildDir(guildId), "config.json"), cfg);
 }
-function loadGuildLibrary(guildId) {
-  const lib = readJSON(path.join(guildDir(guildId), "file-library.json"), {
-    files: []
-  });
+
+// Single global library (main server id) — all files from every server land here
+function globalLibPath() {
+  return path.join(guildDir(GLOBAL_GUILD_ID), "file-library.json");
+}
+function loadGlobalLibrary() {
+  const lib = readJSON(globalLibPath(), { files: [] });
   if (!Array.isArray(lib.files)) lib.files = [];
   return lib;
 }
-function saveGuildLibrary(guildId, lib) {
-  writeJSON(path.join(guildDir(guildId), "file-library.json"), lib);
+function saveGlobalLibrary(lib) {
+  writeJSON(globalLibPath(), lib);
 }
 
 function isBotOwner(userId) {
   return String(userId) === String(OWNER_ID);
 }
 function isGuildOwner(member, guild) {
-  return guild && member && String(guild.ownerId) === String(member.id || member.user?.id);
+  return (
+    guild &&
+    member &&
+    String(guild.ownerId) === String(member.id || member.user?.id)
+  );
 }
 function isAllowedExt(name) {
   const n = String(name || "");
@@ -108,78 +116,69 @@ function normalize(s) {
     .trim();
 }
 
-/** Local guild files + global (main server) files */
-function allSearchableFiles(guildId) {
-  const local = loadGuildLibrary(guildId).files || [];
-  const taggedLocal = local.map((f) => ({ ...f, _scope: "local" }));
-  if (String(guildId) === String(GLOBAL_GUILD_ID)) return taggedLocal;
-  const globalLib = loadGuildLibrary(GLOBAL_GUILD_ID).files || [];
-  const taggedGlobal = globalLib.map((f) => ({ ...f, _scope: "global" }));
-  // prefer local id collisions
-  const seen = new Set(taggedLocal.map((f) => f.id));
-  const merged = [...taggedLocal];
-  for (const f of taggedGlobal) {
-    if (!seen.has(f.id)) merged.push(f);
-  }
-  return merged;
-}
-
-function findFilesInGuild(guildId, query) {
+function findFiles(query) {
   const q = normalize(query);
   if (!q) return [];
   const tokens = q.split(" ").filter(Boolean);
-  const files = allSearchableFiles(guildId);
+  const files = loadGlobalLibrary().files || [];
   return files.filter((f) => {
     if (!isAllowedExt(f.filename || f.name)) return false;
     if (Number(f.size || 0) === 36) return false;
     const name = normalize(f.filename || f.name || "");
     if (!name) return false;
     if (tokens.length) {
-      return tokens.every((tok) => (" " + name + " ").includes(" " + tok + " ") || name.includes(tok));
+      return tokens.every(
+        (tok) =>
+          (" " + name + " ").includes(" " + tok + " ") || name.includes(tok)
+      );
     }
     return name.includes(q);
   });
 }
 
-function getFileById(guildId, id) {
+function getFileById(id) {
   const want = String(id || "").trim();
   if (!want) return null;
-  const files = allSearchableFiles(guildId);
-  const f = files.find((x) => String(x.id) === want) || null;
+  const f =
+    (loadGlobalLibrary().files || []).find((x) => String(x.id) === want) ||
+    null;
   if (!f) return null;
   if (Number(f.size || 0) === 36) return null;
   if (!isAllowedExt(f.filename || f.name)) return null;
   return f;
 }
 
-function indexMessageFiles(guildId, msg) {
-  if (!msg?.attachments?.size && !msg?.attachments?.length) return 0;
-  const lib = loadGuildLibrary(guildId);
-  const existingIds = new Set((lib.files || []).map((f) => f.id));
-  let n = 0;
-  const list =
-    typeof msg.attachments.values === "function"
-      ? [...msg.attachments.values()]
-      : Array.isArray(msg.attachments)
-        ? msg.attachments
-        : [...(msg.attachments || [])];
+/** Always writes into the MAIN (global) library — never into other servers' libs */
+function indexMessageFiles(msg, sourceGuildId) {
+  const atts = collectAttachments(msg);
+  if (!atts.length) return 0;
 
-  for (const a of list) {
+  const lib = loadGlobalLibrary();
+  const existingIds = new Set(lib.files.map((f) => f.id));
+  let n = 0;
+
+  for (const a of atts) {
     const name = a.name || a.filename || "";
     if (!isAllowedExt(name)) continue;
     const url = a.url || a.proxyURL || a.proxy_url;
     if (!url) continue;
     const size = Number(a.size || 0);
     if (size === 36) continue;
+
     const exists = lib.files.some(
       (f) =>
         f.url === url ||
-        (f.messageId === msg.id && f.filename === name) ||
-        (f.filename === name && f.size === size && f.channelId === msg.channelId)
+        (String(f.messageId) === String(msg.id) && f.filename === name) ||
+        (f.filename === name &&
+          f.size === size &&
+          String(f.channelId) === String(msg.channelId || msg.channel?.id))
     );
     if (exists) continue;
+
+    const id = makeId(existingIds);
+    existingIds.add(id);
     lib.files.push({
-      id: makeId(existingIds),
+      id,
       filename: name,
       url,
       proxyURL: a.proxyURL || a.proxy_url || url,
@@ -187,14 +186,34 @@ function indexMessageFiles(guildId, msg) {
       channelId: String(msg.channelId || msg.channel?.id || ""),
       messageId: String(msg.id || ""),
       attachmentId: a.id ? String(a.id) : null,
-      guildId: String(guildId),
+      sourceGuildId: String(sourceGuildId || msg.guildId || msg.guild?.id || ""),
+      guildId: String(GLOBAL_GUILD_ID),
       addedAt: Date.now()
     });
-    existingIds.add(lib.files[lib.files.length - 1].id);
     n++;
   }
-  if (n) saveGuildLibrary(guildId, lib);
+  if (n) saveGlobalLibrary(lib);
   return n;
+}
+
+function collectAttachments(msg) {
+  if (!msg) return [];
+  try {
+    if (msg.attachments && typeof msg.attachments.values === "function") {
+      return [...msg.attachments.values()];
+    }
+  } catch {}
+  try {
+    if (Array.isArray(msg.attachments)) return msg.attachments;
+  } catch {}
+  try {
+    if (msg.attachments?.size) {
+      const out = [];
+      msg.attachments.forEach((a) => out.push(a));
+      return out;
+    }
+  } catch {}
+  return [];
 }
 
 async function getFreshUrl(file) {
@@ -202,7 +221,7 @@ async function getFreshUrl(file) {
   try {
     if (file.channelId && file.messageId) {
       const ch = await client.channels.fetch(file.channelId).catch(() => null);
-      if (ch && ch.messages) {
+      if (ch?.messages) {
         const orig = await ch.messages.fetch(file.messageId).catch(() => null);
         if (orig) {
           let fresh = null;
@@ -222,14 +241,12 @@ async function getFreshUrl(file) {
             if (sz === 36) return null;
             file.url = fresh.url;
             file.size = sz || file.size;
-            // persist into the library it belongs to
-            const gid = file.guildId || GLOBAL_GUILD_ID;
-            const lib = loadGuildLibrary(gid);
+            const lib = loadGlobalLibrary();
             const hit = lib.files.find((x) => x.id === file.id);
             if (hit) {
               hit.url = file.url;
               hit.size = file.size;
-              saveGuildLibrary(gid, lib);
+              saveGlobalLibrary(lib);
             }
             return fresh.url;
           }
@@ -266,24 +283,39 @@ function buildFinderV2Payload({ listLines, pageLabel, actionRow }) {
   };
 }
 
+/** One message only — edit deferred/loading reply, never delete it */
 async function replyV2(message, payload) {
   const base = {
     ...payload,
-    allowedMentions: { repliedUser: false, parse: [] },
-    reply: message?.id
-      ? { messageReference: message.id, failIfNotExists: false }
-      : undefined
+    allowedMentions: { repliedUser: false, parse: [] }
   };
   try {
     if (message?._interaction) {
       const inter = message._interaction;
-      if (inter.deferred || inter.replied) return await inter.editReply(base);
+      if (inter.deferred || inter.replied) {
+        return await inter.editReply(base);
+      }
       return await inter.reply({ ...base, ephemeral: false });
     }
-    return await message.channel.send(base);
-  } catch {
-    const { reply, ...rest } = base;
-    return await message.channel.send(rest);
+    // prefix: reply without wiping user command
+    if (message?.channel?.send) {
+      return await message.channel.send({
+        ...base,
+        reply: message.id
+          ? { messageReference: message.id, failIfNotExists: false }
+          : undefined
+      });
+    }
+  } catch (e1) {
+    try {
+      if (message?._interaction) {
+        return await message._interaction.editReply(base);
+      }
+      return await message.channel.send(base);
+    } catch (e2) {
+      console.warn("⚠️ replyV2:", e2.message?.slice?.(0, 120));
+      throw e2;
+    }
   }
 }
 
@@ -364,7 +396,8 @@ function canMemberUseHere(interactionOrMsg) {
   if (!cfg.allowedChannelId) {
     return {
       ok: false,
-      reason: "❌ this server is not set up. Ask the server owner to run `/setup`."
+      reason:
+        "❌ this server is not set up. Ask the server owner to run `/setup`."
     };
   }
   if (String(channelId) !== String(cfg.allowedChannelId)) {
@@ -377,18 +410,6 @@ function canMemberUseHere(interactionOrMsg) {
 }
 
 async function handleFind(msg, query) {
-  const guildId = msg.guildId || msg.guild?.id;
-  if (!guildId) {
-    await replyV2(msg, {
-      flags: IS_COMPONENTS_V2,
-      components: [{
-        type: 17,
-        accent_color: ACCENT,
-        components: [{ type: 10, content: "### Input Error\nGuild only." }]
-      }]
-    }).catch(() => {});
-    return;
-  }
   const gate = canMemberUseHere(msg);
   if (!gate.ok) {
     await replyV2(msg, {
@@ -413,7 +434,7 @@ async function handleFind(msg, query) {
     }).catch(() => {});
     return;
   }
-  const results = findFilesInGuild(guildId, query);
+  const results = findFiles(query);
   if (!results.length) {
     await replyV2(msg, {
       flags: IS_COMPONENTS_V2,
@@ -456,25 +477,12 @@ async function handleFind(msg, query) {
       totalPages,
       messageId: sent.id,
       authorId: String(msg.author?.id || msg.user?.id),
-      guildId,
       createdAt: Date.now()
     });
   }
 }
 
 async function handleGet(msg, idRaw) {
-  const guildId = msg.guildId || msg.guild?.id;
-  if (!guildId) {
-    await replyV2(msg, {
-      flags: IS_COMPONENTS_V2,
-      components: [{
-        type: 17,
-        accent_color: ACCENT,
-        components: [{ type: 10, content: "### Input Error\nGuild only." }]
-      }]
-    }).catch(() => {});
-    return;
-  }
   const gate = canMemberUseHere(msg);
   if (!gate.ok) {
     await replyV2(msg, {
@@ -491,7 +499,7 @@ async function handleGet(msg, idRaw) {
     .split(/[\s,]+/)
     .map((s) => s.trim())
     .filter(Boolean);
-  if (!ids.length) {
+  if (!ids.length || ids.length > 1) {
     await replyV2(msg, {
       flags: IS_COMPONENTS_V2,
       components: [{
@@ -506,19 +514,7 @@ async function handleGet(msg, idRaw) {
     }).catch(() => {});
     return;
   }
-  // free bot: 1 id only
-  if (ids.length > 1) {
-    await replyV2(msg, {
-      flags: IS_COMPONENTS_V2,
-      components: [{
-        type: 17,
-        accent_color: ACCENT,
-        components: [{ type: 10, content: "### ID Error\nOnly **1** ID at a time." }]
-      }]
-    }).catch(() => {});
-    return;
-  }
-  const file = getFileById(guildId, ids[0]);
+  const file = getFileById(ids[0]);
   if (!file) {
     await replyV2(msg, {
       flags: IS_COMPONENTS_V2,
@@ -550,10 +546,12 @@ async function handleGet(msg, idRaw) {
     }).catch(() => {});
     return;
   }
-  // Just the file — no "Here you go!"
+  // File only — no "Here you go!", edit same slash reply
   try {
     if (msg._interaction) {
       await msg._interaction.editReply({
+        content: null,
+        components: [],
         files: [{ attachment: url, name: file.filename || "file" }]
       });
     } else {
@@ -570,18 +568,67 @@ async function handleGet(msg, idRaw) {
         accent_color: ACCENT,
         components: [{
           type: 10,
-          content: "### Input Error\nFailed to send file: " + String(e.message || e).slice(0, 100)
+          content:
+            "### Input Error\nFailed to send file: " +
+            String(e.message || e).slice(0, 100)
         }]
       }]
     }).catch(() => {});
   }
 }
 
+/** Scan every text channel in a guild; files always go to GLOBAL library */
+async function scanGuildChannels(guild, onProgress) {
+  let scanned = 0;
+  let added = 0;
+  let skipped = 0;
+  let channelsDone = 0;
+  const channels = guild.channels.cache.filter(
+    (c) =>
+      c.type === ChannelType.GuildText ||
+      c.type === ChannelType.GuildAnnouncement
+  );
+
+  for (const ch of channels.values()) {
+    channelsDone++;
+    if (typeof onProgress === "function") {
+      try {
+        await onProgress({ channelsDone, totalChannels: channels.size, scanned, added, skipped, channelName: ch.name });
+      } catch {}
+    }
+    let lastId = undefined;
+    try {
+      for (let page = 0; page < 30; page++) {
+        const batch = await ch.messages.fetch({
+          limit: 100,
+          ...(lastId ? { before: lastId } : {})
+        });
+        if (!batch.size) break;
+        for (const m of batch.values()) {
+          scanned++;
+          const atts = collectAttachments(m);
+          if (!atts.length) continue;
+          for (const a of atts) {
+            if (!isAllowedExt(a.name || a.filename || "")) skipped++;
+          }
+          added += indexMessageFiles(m, guild.id);
+          lastId = m.id;
+        }
+        if (batch.size < 100) break;
+      }
+    } catch (e) {
+      console.warn(`⚠️ scan #${ch.name}:`, e.message?.slice?.(0, 80) || e);
+    }
+  }
+  return { scanned, added, skipped, channelsDone, totalChannels: channels.size };
+}
+
 client.once("clientReady", async () => {
   console.log("==========================================");
   console.log("✅ FINDER BOT ONLINE:", client.user.tag);
   console.log("🏠 Guilds:", client.guilds.cache.size);
-  console.log("🌍 Global guild:", GLOBAL_GUILD_ID);
+  console.log("🌍 Global library guild:", GLOBAL_GUILD_ID);
+  console.log("📚 Global files:", loadGlobalLibrary().files.length);
   console.log("👑 Owner:", OWNER_ID);
   console.log("==========================================");
   try {
@@ -616,13 +663,15 @@ client.on("interactionCreate", async (interaction) => {
         }
         const ch = interaction.options.getChannel("channel");
         if (!ch || ch.type !== ChannelType.GuildText) {
-          return interaction.reply({ content: "❌ pick a text channel.", ephemeral: true });
+          return interaction.reply({
+            content: "❌ pick a text channel.",
+            ephemeral: true
+          });
         }
         const cfg = loadGuildConfig(interaction.guildId);
         cfg.allowedChannelId = ch.id;
         saveGuildConfig(interaction.guildId, cfg);
-        const lib = loadGuildLibrary(interaction.guildId);
-        const globalCount = loadGuildLibrary(GLOBAL_GUILD_ID).files?.length || 0;
+        const globalCount = loadGlobalLibrary().files.length;
         return interaction.reply({
           flags: IS_COMPONENTS_V2,
           components: [{
@@ -633,17 +682,16 @@ client.on("interactionCreate", async (interaction) => {
               content:
                 "### Setup complete\nMembers can use `/find` & `/get` only in <#" +
                 ch.id +
-                ">.\nThis server files: **" +
-                (lib.files?.length || 0) +
-                "**\nGlobal files: **" +
+                ">.\nGlobal library files: **" +
                 globalCount +
-                "**"
+                "**\n-# Scanned files from any server go to the main library."
             }]
           }]
         });
       }
 
       if (interaction.commandName === "find") {
+        // One message: defer → edit (never delete)
         await interaction.deferReply({ ephemeral: false }).catch(() => {});
         const query = interaction.options.getString("query") || "";
         const msg = proxyMsg(interaction, "/find " + query);
@@ -670,10 +718,12 @@ client.on("interactionCreate", async (interaction) => {
           })
           .catch(() => {});
       }
-      if (interaction.customId !== "prev_page" && interaction.customId !== "next_page") return;
+      if (interaction.customId !== "prev_page" && interaction.customId !== "next_page")
+        return;
 
       if (interaction.customId === "next_page") {
-        if (menu.page >= menu.totalPages) return interaction.deferUpdate().catch(() => {});
+        if (menu.page >= menu.totalPages)
+          return interaction.deferUpdate().catch(() => {});
         menu.page++;
       } else {
         if (menu.page <= 1) return interaction.deferUpdate().catch(() => {});
@@ -702,6 +752,7 @@ client.on("interactionCreate", async (interaction) => {
         pageLabel: `Pages ${menu.page}/${menu.totalPages}`,
         actionRow: row
       });
+      // update = edit same message (does not remove)
       await interaction.update(v2).catch(() => {});
     }
   } catch (e) {
@@ -713,14 +764,13 @@ client.on("messageCreate", async (msg) => {
   try {
     if (!msg || msg.author?.bot) return;
 
-    // Auto-index allowed files in the set channel
-    if (msg.guild && msg.attachments?.size) {
-      const cfg = loadGuildConfig(msg.guild.id);
-      if (cfg.allowedChannelId && String(msg.channelId) === String(cfg.allowedChannelId)) {
-        const n = indexMessageFiles(msg.guild.id, msg);
-        if (n > 0) {
-          console.log(`📚 +${n} file(s) [.txt/.lua/.luau/.zip] in ${msg.guild.name}`);
-        }
+    // Live index: any allowed file posted anywhere bot can see → GLOBAL library
+    if (msg.guild && collectAttachments(msg).length) {
+      const n = indexMessageFiles(msg, msg.guild.id);
+      if (n > 0) {
+        console.log(
+          `📚 +${n} → global lib from ${msg.guild.name} #${msg.channel?.name || "?"}`
+        );
       }
     }
 
@@ -731,13 +781,14 @@ client.on("messageCreate", async (msg) => {
       if (!isBotOwner(msg.author.id)) {
         return msg.reply({ content: "❌ owner only." }).catch(() => {});
       }
+      const globalCount = loadGlobalLibrary().files.length;
       const lines = [];
       for (const g of client.guilds.cache.values()) {
-        const lib = loadGuildLibrary(g.id);
         const cfg = loadGuildConfig(g.id);
-        const tag = String(g.id) === String(GLOBAL_GUILD_ID) ? " 🌍 GLOBAL" : "";
+        const tag =
+          String(g.id) === String(GLOBAL_GUILD_ID) ? " 🌍 MAIN/GLOBAL" : "";
         lines.push(
-          `> **${g.name}** \`${g.id}\`${tag} — files: **${lib.files?.length || 0}** — channel: ${
+          `> **${g.name}** \`${g.id}\`${tag} — channel: ${
             cfg.allowedChannelId ? `<#${cfg.allowedChannelId}>` : "not set"
           }`
         );
@@ -750,10 +801,11 @@ client.on("messageCreate", async (msg) => {
             accent_color: ACCENT,
             components: [{
               type: 10,
-              content:
+              content: (
                 "### Server List\n" +
                 (lines.length ? lines.join("\n") : "No guilds.") +
-                `\n\n-# Total guilds: ${client.guilds.cache.size}`
+                `\n\n-# Global library files: **${globalCount}**\n-# Total guilds: ${client.guilds.cache.size}`
+              ).slice(0, 3900)
             }]
           }]
         })
@@ -766,7 +818,8 @@ client.on("messageCreate", async (msg) => {
         return msg.reply({ content: "❌ owner only." }).catch(() => {});
       }
       const id = txt.replace(/^\.leave\s*/i, "").trim();
-      if (!id) return msg.reply({ content: "❌ usage: `.leave <guild id>`" }).catch(() => {});
+      if (!id)
+        return msg.reply({ content: "❌ usage: `.leave <guild id>`" }).catch(() => {});
       const g = client.guilds.cache.get(id);
       if (!g) return msg.reply({ content: "❌ guild not found." }).catch(() => {});
       const name = g.name;
@@ -777,19 +830,26 @@ client.on("messageCreate", async (msg) => {
           components: [{
             type: 17,
             accent_color: ACCENT,
-            components: [{ type: 10, content: `### Left\nLeft **${name}** (\`${id}\`).` }]
+            components: [{
+              type: 10,
+              content: `### Left\nLeft **${name}** (\`${id}\`).`
+            }]
           }]
         })
         .catch(() => {});
       return;
     }
 
+    // .scan — whole SERVER (all text channels), files → GLOBAL library only
     if (/^\.scan(?:\s|$)/i.test(txt)) {
-      if (!msg.guild) return msg.reply({ content: "❌ guild only." }).catch(() => {});
+      if (!msg.guild)
+        return msg.reply({ content: "❌ guild only." }).catch(() => {});
       if (!isBotOwner(msg.author.id) && !isGuildOwner(msg.member, msg.guild)) {
         return msg.reply({ content: "❌ server owner only." }).catch(() => {});
       }
-      const status = await msg.channel
+
+      // status message — edit in place, do not delete
+      let statusMsg = await msg.channel
         .send({
           flags: IS_COMPONENTS_V2,
           components: [{
@@ -797,44 +857,37 @@ client.on("messageCreate", async (msg) => {
             accent_color: ACCENT,
             components: [{
               type: 10,
-              content: "### Scanning...\n⏳ Only `.txt` `.lua` `.luau` `.zip` files..."
+              content:
+                "### Scanning server...\n⏳ All channels · only `.txt` `.lua` `.luau` `.zip`\nFiles save to **main global** library."
             }]
           }]
         })
         .catch(() => null);
 
-      let scanned = 0;
-      let added = 0;
-      let skipped = 0;
-      let lastId = undefined;
-      try {
-        for (let i = 0; i < 50; i++) {
-          const batch = await msg.channel.messages.fetch({
-            limit: 100,
-            ...(lastId ? { before: lastId } : {})
-          });
-          if (!batch.size) break;
-          for (const m of batch.values()) {
-            scanned++;
-            if (!m.attachments?.size) continue;
-            for (const a of m.attachments.values()) {
-              const name = a.name || a.filename || "";
-              if (!isAllowedExt(name)) {
-                skipped++;
-                continue;
-              }
-            }
-            added += indexMessageFiles(msg.guild.id, m);
-            lastId = m.id;
-          }
-          if (batch.size < 100) break;
-        }
-      } catch (e) {
-        console.error("scan:", e.message);
-      }
-      const lib = loadGuildLibrary(msg.guild.id);
-      const isGlobal = String(msg.guild.id) === String(GLOBAL_GUILD_ID);
-      const done = {
+      let lastEdit = 0;
+      const result = await scanGuildChannels(msg.guild, async (p) => {
+        const now = Date.now();
+        if (now - lastEdit < 2500) return;
+        lastEdit = now;
+        if (!statusMsg?.edit) return;
+        await statusMsg
+          .edit({
+            flags: IS_COMPONENTS_V2,
+            components: [{
+              type: 17,
+              accent_color: ACCENT,
+              components: [{
+                type: 10,
+                content:
+                  `### Scanning server...\nChannel **${p.channelsDone}/${p.totalChannels}** \`#${p.channelName}\`\nMessages: **${p.scanned}** · Added: **${p.added}**`
+              }]
+            }]
+          })
+          .catch(() => {});
+      });
+
+      const libCount = loadGlobalLibrary().files.length;
+      const donePayload = {
         flags: IS_COMPONENTS_V2,
         components: [{
           type: 17,
@@ -842,13 +895,12 @@ client.on("messageCreate", async (msg) => {
           components: [{
             type: 10,
             content:
-              `### Scan complete\nMessages checked: **${scanned}**\nNew files added: **${added}**\nSkipped (not .txt/.lua/.luau/.zip): **${skipped}**\nLibrary size: **${lib.files?.length || 0}**` +
-              (isGlobal ? "\n-# This is the **GLOBAL** library (shared to all servers)." : "\n-# This server only (+ global files in /find).")
+              `### Scan complete\nChannels: **${result.channelsDone}/${result.totalChannels}**\nMessages checked: **${result.scanned}**\nNew files added: **${result.added}**\nSkipped (wrong ext): **${result.skipped}**\nGlobal library size: **${libCount}**\n-# All files stored on main server library only.`
           }]
         }]
       };
-      if (status?.edit) await status.edit(done).catch(() => msg.channel.send(done));
-      else await msg.channel.send(done).catch(() => {});
+      if (statusMsg?.edit) await statusMsg.edit(donePayload).catch(() => msg.channel.send(donePayload));
+      else await msg.channel.send(donePayload).catch(() => {});
       return;
     }
   } catch (e) {
@@ -862,7 +914,8 @@ app.get("/health", (_, res) =>
   res.status(200).json({
     bot: client.user?.tag || null,
     guilds: client.guilds.cache.size,
-    globalGuild: GLOBAL_GUILD_ID
+    globalGuild: GLOBAL_GUILD_ID,
+    globalFiles: loadGlobalLibrary().files.length
   })
 );
 app.listen(PORT, "0.0.0.0", () => console.log("🌐 Port", PORT));
